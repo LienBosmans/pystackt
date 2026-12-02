@@ -55,19 +55,22 @@ def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2
         for table_name,column_name,data_type in quack.sql(get_columns_sql).fetchall():
             columns.setdefault(table_name,[]).append((column_name,data_type))
 
-    # 1. Declare the tables, with keys, in SQLite
+    # 1. Declare the tables, with keys, in SQLite (one transaction instead of one per statement)
     with sqlite3.connect(sqlite_db) as lite:
+        lite.execute("BEGIN")
         for table_name,table_columns in columns.items():
             lite.execute(f'DROP TABLE IF EXISTS "{table_name}"')
             lite.execute(f'CREATE TABLE "{table_name}" ({_sqlite_column_definitions(table_name,table_columns)})')
     lite.close()
 
-    # 2. Fill them from DuckDB
+    # 2. Fill them from DuckDB (one transaction instead of one per table)
     with _connection(quack_db,con) as quack:
         quack.sql(f"ATTACH '{sqlite_db}' as sqlite_db (TYPE sqlite);")
+        quack.begin()
         for table_name,table_columns in columns.items():
             column_list = ", ".join(f'"{name}"' for name,_ in table_columns)
             quack.sql(f'INSERT INTO sqlite_db."{table_name}" ({column_list}) SELECT {column_list} FROM {quack_schema}."{table_name}";')
+        quack.commit()
         quack.sql("DETACH sqlite_db;")
 
     # 3. Check that every reference resolves
