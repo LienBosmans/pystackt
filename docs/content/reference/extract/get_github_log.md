@@ -15,7 +15,8 @@ get_github_log(
     only_closed=True,
     extended_attributes=True,
     deduplicate_commits=True,
-    link_cross_references=True
+    link_cross_references=True,
+    prefetch_workers=0
 )
 ```
 
@@ -32,6 +33,7 @@ get_github_log(
 | `extended_attributes`  | `bool`   | If `True` (default), timeline events keep label names, review states, cross-reference sources, commit ids, state reasons and milestone titles as event attributes. |
 | `deduplicate_commits`  | `bool`   | If `True` (default), a commit that appears in several pull requests is one commit object. |
 | `link_cross_references`| `bool`   | If `True` (default), every `cross-referenced` event is linked to the issue or pull request that made the reference. |
+| `prefetch_workers`     | `int`    | Number of threads that fetch timelines ahead of mapping. Default 0: one request at a time, as GitHub recommends. |
 
 
 ### Generating a GitHub Access Token (`GITHUB_ACCESS_TOKEN`)
@@ -67,7 +69,10 @@ The same commit can appear in several pull requests, for example when work moves
 A `cross-referenced` event means that another issue or pull request mentions this one, in the same repository or in another. With `link_cross_references=True`, the event is linked (qualifier `source`) to the item that made the reference, and the referenced issue gets an object-to-object relation `referenced_by` to it, at the time of the reference. If that item is part of the extraction, the link goes to its `issue` object. Otherwise (another repository, or this repository but not extracted, for example still open) it becomes a lightweight `external_issue` object with the fields that come with the reference: repository, number, kind (issue or pull request), URL, title, state, opening, closing and merge times, and its author (object-to-object relation `created`). The state and closing time are as seen at extraction time. No other repository is extracted. Set `link_cross_references=False` (with `extended_attributes=False` and `deduplicate_commits=False`) to reproduce the output of PyStack't 0.1.0.
 
 ### Speed and robustness
-- Issues are read from the issue listing, without one extra request per issue, and lists are requested 100 items per page. One GitHub client is reused for all requests. This needs about a third of the requests of PyStack't 0.1.0, with the same output.
+- Issues are read from the issue listing, without one extra request per issue, and lists are requested 100 items per page. One lazy GitHub client is reused for all requests, and PyGithub's 0.25 s pause before every request is switched off (GitHub asks for pauses only between write requests).
+- Timelines are fetched 100 items ahead, and the creation dates of the accounts they mention are looked up together: one GraphQL request per 100 accounts instead of one request per account. Accounts that GraphQL does not confirm are looked up one by one as before.
+- Together this needs fewer than half the requests of PyStack't 0.1.0 and less than half the time, with the same output: on the 60 newest closed issues of camunda/camunda-modeler, 62 instead of 150 requests.
+- `prefetch_workers=2` or `3` fetches timelines with that many threads; the output stays the same because items are still mapped one by one in listing order. Keep it at 0 for large extractions and shared tokens: GitHub recommends serial requests, and the hourly limit (5,000 requests for a personal token) is not raised.
 - Accounts that were deleted or suspended still appear on timelines, but their profile can no longer be fetched. Their objects get the attributes that the timeline provides, and the issue is extracted normally.
 - If an issue cannot be extracted (for example after a GitHub error), it is skipped as a whole: nothing that was already mapped for that issue is kept.
 
