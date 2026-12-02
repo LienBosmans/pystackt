@@ -42,13 +42,17 @@ from pystackt.extractors.github.output_data import (   # converts custom class o
 
 def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                    max_issues:int,save_after_num_issues:int=5000,
-                   quack_db:str="./quack.duckdb",schema:str="main"):
+                   quack_db:str="./quack.duckdb",schema:str="main",
+                   extended_attributes:bool=True):
     """
     Uses Github access token to extract event data related from issues in specified GitHub repository (`repo_owner`/`repo_name`),
     and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed.
     If max_issues is None, all issues are returned.
     Progress updates will be printed every 1% progress and every 5 minutes.
 
+    `extended_attributes` keeps label names, review states, cross-reference sources, commit ids, state reasons and
+    milestone titles as event attributes (see `EXTENDED_EVENT_ATTRIBUTES`). Set it to False to reproduce the output
+    of PyStack't 0.1.0.
     An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed again.
     """
 
@@ -136,7 +140,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                 timeline_event_data = timeline_event.raw_data
 
                 # new event (type determined by timeline_event_data) and user data related to the event
-                new_event,event_user_data = _new_timeline_event(issue_object,timeline_event_data,event_types,events,event_attributes,event_attribute_values,return_user_data=True)
+                new_event,event_user_data = _new_timeline_event(issue_object,timeline_event_data,event_types,events,event_attributes,event_attribute_values,return_user_data=True,extended_attributes=extended_attributes)
 
                 if new_event is not None:
                     # link "issue" object to new event

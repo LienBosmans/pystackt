@@ -2,6 +2,31 @@ from pystackt.extractors.github.class_definitions import *
 from pystackt.extractors.github.get_data import _get_user_data
 import json
 
+
+def _nested(data:dict, *path):
+    """Returns data[path[0]][path[1]]..., or None as soon as a level is missing."""
+    for key in path:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data
+
+
+# Event attributes kept from timeline events in addition to `author_association` (when `extended_attributes=True`).
+# Each value describes the event itself, at the time it happened. They are read from timeline events only:
+# the issue payload used for the `created` event holds the *current* milestone and state reason of the issue,
+# which would leak later information into the creation event.
+EXTENDED_EVENT_ATTRIBUTES = {
+    'label':        lambda d: _nested(d, 'label', 'name'),                               # labeled, unlabeled
+    'review_state': lambda d: d.get('state') if d.get('event') == 'reviewed' else None,  # approved, changes_requested, commented, dismissed
+    'source_issue': lambda d: _nested(d, 'source', 'issue', 'html_url'),                 # cross-referenced: the issue or PR that mentions this one (any repository)
+    'commit_id':    lambda d: d.get('commit_id'),                                        # closed, referenced, merged: the commit involved
+    'state_reason': lambda d: d.get('state_reason'),                                     # closed, reopened: completed, not_planned, duplicate, reopened
+    'milestone':    lambda d: _nested(d, 'milestone', 'title'),                          # milestoned, demilestoned
+}
+
+EVENT_ATTRIBUTE_DATATYPES = {'author_association': 'varchar', **{name: 'varchar' for name in EXTENDED_EVENT_ATTRIBUTES}}
+
 def _new_object_issue(issue_data:dict,object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict) -> Object:
     '''Returns a new object of type `issue` and adds it to the objects dictionary.
     Next, calls function `new_issue_attributes` to create and store its attributes.'''
@@ -203,11 +228,12 @@ def _new_event_created(issue_data:dict,event_types:dict,events:dict,event_attrib
     return new_event
 
 
-def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict,return_user_data:bool=False) -> Event:
+def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict,return_user_data:bool=False,extended_attributes:bool=False) -> Event:
     '''Returns new event. Event type is determined by `timeline_event_data`. 
     New types are added to `event_types`. New event is added to `events`.
     Next, calls function `new_issue_attributes` to create and store its attributes.
-    In case `return_user_data` is set to `True`, the user data will be returned as a second argument.'''
+    In case `return_user_data` is set to `True`, the user data will be returned as a second argument.
+    In case `extended_attributes` is set to `True`, the attributes in `EXTENDED_EVENT_ATTRIBUTES` are kept as well.'''
 
     event_type_name = timeline_event_data.get('event')
     timestamp = timeline_event_data.get('created_at')
@@ -254,7 +280,7 @@ def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,e
     new_event = Event(event_type,timestamp,f"{event_type_name} ({issue_object.description})")
     events[new_event.id] = new_event
 
-    _new_event_attributes(new_event,timeline_event_data,event_attributes,event_types,event_attribute_values)
+    _new_event_attributes(new_event,timeline_event_data,event_attributes,event_types,event_attribute_values,extended=extended_attributes)
 
     if return_user_data:
         return [new_event,user_data]
@@ -262,8 +288,10 @@ def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,e
         return new_event
 
 
-def _new_event_attributes(new_event:Event,event_data:dict,event_attributes:dict,event_types:dict,event_attribute_values:dict) -> None:
-    """Sets the attributes of a new event and add them to the event_attribute_values dictionary."""
+def _new_event_attributes(new_event:Event,event_data:dict,event_attributes:dict,event_types:dict,event_attribute_values:dict,extended:bool=False) -> None:
+    """Sets the attributes of a new event and add them to the event_attribute_values dictionary.
+    With `extended=True`, the attributes in `EXTENDED_EVENT_ATTRIBUTES` are added when the event carries a value.
+    An extended attribute is defined for an event type only once a value occurs for that type."""
 
     attributes = [['author_association','author_association'],]     # first string is key to get attribute, second string is key to use to extract from event_data
 
@@ -276,6 +304,15 @@ def _new_event_attributes(new_event:Event,event_data:dict,event_attributes:dict,
 
         if attribute_value is not None:
             new_event_attribute_value = EventAttributeValue(new_event,event_attribute,attribute_value)
+            event_attribute_values[new_event_attribute_value.id] = new_event_attribute_value
+
+    if extended:
+        for attribute_name,get_value in EXTENDED_EVENT_ATTRIBUTES.items():
+            attribute_value = get_value(event_data)
+            if attribute_value is None:
+                continue
+            event_attribute = _get_or_create_event_attribute(attribute_name,new_event.event_type_description,event_types,event_attributes)
+            new_event_attribute_value = EventAttributeValue(new_event,event_attribute,str(attribute_value))
             event_attribute_values[new_event_attribute_value.id] = new_event_attribute_value
 
     return None
@@ -303,8 +340,8 @@ def _get_or_create_event_attribute(attribute_description:str,event_type_descript
     if event_attribute is None:
         event_type = _get_or_create_event_type(event_type_description,event_types)
 
-        if attribute_description in ('author_association'):
-            datatype = 'varchar'
+        if attribute_description in EVENT_ATTRIBUTE_DATATYPES:
+            datatype = EVENT_ATTRIBUTE_DATATYPES[attribute_description]
         else: # catch-all just in case
             print(f"Unknown attribute_description '{attribute_description}' detected, defaulted to 'string' as datatype. Please add this attribute in the function `get_or_create_event_attribute()` for next time.")
             datatype = 'varchar'
