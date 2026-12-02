@@ -9,6 +9,12 @@ from github.GithubException import UnknownObjectException
 # in server order, so the data are identical.
 PER_PAGE = 100
 
+# PyGithub (since 2.1) sleeps until 0.25 s have passed since the end of the previous request, before every request.
+# The extractor only reads (GET) and sends one request at a time, which is what GitHub's guidance asks for;
+# GitHub asks for a pause only between POST, PATCH, PUT and DELETE requests. The pause therefore only adds
+# about 0.25 s to every request. Rate-limit responses are still handled by PyGithub's GithubRetry.
+SECONDS_BETWEEN_REQUESTS = None
+
 
 @lru_cache(maxsize=None)
 def _github_client(github_access_token:str) -> Github:
@@ -16,7 +22,7 @@ def _github_client(github_access_token:str) -> Github:
     connection for every user lookup and keeps a single view of the rate limit.'''
 
     auth = Auth.Token(github_access_token)
-    return Github(auth=auth, per_page=PER_PAGE)
+    return Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS)
 
 
 def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str):
