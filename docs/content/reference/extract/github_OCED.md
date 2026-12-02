@@ -8,6 +8,7 @@
 | **User**      | GitHub user accounts and commit authors.  |
 | **Team**      | Represents GitHub teams.                  |
 | **Commit**    | Represents individual commits, one object per commit (sha), also when a commit appears in several pull requests (`deduplicate_commits=True`). |
+| **External issue** | An issue or pull request outside the extraction (another repository, or not extracted) that references an extracted issue (`link_cross_references=True`). |
 
 > **Note:** Commits are often not linked to a GitHub user account. In such cases, the committer's name is used instead of an unique user ID, which may result in multiple user objects for the same person.  
 
@@ -29,6 +30,8 @@
 | Commit  | **sha**             | Unique identifier (hash) of the commit.               |
 | Commit  | **commit_message**  | Commit message describing the changes.                |
 | Commit  | **url**             | URL to view the commit on GitHub.                     |
+| External issue | **repository**, **number**, **kind**, **url**, **title** | Where the referencing item lives and what it is (`issue` or `pull_request`). |
+| External issue | **state**, **opened_at**, **closed_at**, **merged_at** | From the reference payload; state and closing time as seen at extraction time. |
 
 > **Note:** "Committers" do not have user attributes.  
 
@@ -64,6 +67,7 @@
 | Review Requested, Review Request Removed      | Team              | **requested_team**        | A team was added or removed as a reviewer.            |
 | Assigned, Unassigned                          | User              | **assignee**              | A user was assigned to or unassigned from an issue.   |
 | Committed                                     | Commit            | **committed**             | A commit was created.                                 |
+| Cross-referenced                              | Issue or External issue | **source**          | The issue or pull request that made the reference (`link_cross_references=True`). |
 
 > **Note:** actor is not available for the event type `committed`.  
 
@@ -74,6 +78,8 @@
 | Issue     | User              | **created by**            |                                                       |
 | Issue     | User              | **requested_reviewer**    | dynamic, set to `null` when 'Review Request Removed'  |
 | Issue     | Team              | **requested_team**        | dynamic, set to `null` when 'Review Request Removed'  |
+| Issue     | Issue or External issue | **referenced_by**   | at the time of the cross-reference (`link_cross_references=True`) |
+| External issue | User         | **created**               | the author of the referencing item                    |
 
 
 For implementation details, you can check the documentation of the code itself in the [GitHub repository](https://github.com/LienBosmans/pystackt/tree/main/src/pystackt/extractors/github).

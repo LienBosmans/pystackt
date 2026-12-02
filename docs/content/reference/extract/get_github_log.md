@@ -14,7 +14,8 @@ get_github_log(
     schema="main",
     only_closed=True,
     extended_attributes=True,
-    deduplicate_commits=True
+    deduplicate_commits=True,
+    link_cross_references=True
 )
 ```
 
@@ -30,6 +31,7 @@ get_github_log(
 | `only_closed`          | `bool`   | If `True` (default), only issues and pull requests that are closed are extracted. If `False`, open ones are included too. |
 | `extended_attributes`  | `bool`   | If `True` (default), timeline events keep label names, review states, cross-reference sources, commit ids, state reasons and milestone titles as event attributes. |
 | `deduplicate_commits`  | `bool`   | If `True` (default), a commit that appears in several pull requests is one commit object. |
+| `link_cross_references`| `bool`   | If `True` (default), every `cross-referenced` event is linked to the issue or pull request that made the reference. |
 
 
 ### Generating a GitHub Access Token (`GITHUB_ACCESS_TOKEN`)
@@ -56,10 +58,13 @@ GitHub's timeline events carry more information than the event type. With `exten
 | `state_reason` | `closed`, `reopened`          | For example `completed`, `not_planned`, `duplicate`; GitHub leaves it empty for many closures |
 | `milestone`    | `milestoned`, `demilestoned`  | Milestone title |
 
-These attributes are read from timeline events only. The `created` event is built from the issue itself, whose milestone and state reason describe the issue at extraction time, not at creation. Set `extended_attributes=False` (and `deduplicate_commits=False`) to reproduce the output of PyStack't 0.1.0.
+These attributes are read from timeline events only. The `created` event is built from the issue itself, whose milestone and state reason describe the issue at extraction time, not at creation. Set `extended_attributes=False`, `deduplicate_commits=False` and `link_cross_references=False` to reproduce the output of PyStack't 0.1.0.
 
 ### Commit objects (`deduplicate_commits`)
 The same commit can appear in several pull requests, for example when work moves to a new pull request. With `deduplicate_commits=True`, such a commit is one object that is linked to every pull request in which it appears.
+
+### Cross-references (`link_cross_references`)
+A `cross-referenced` event means that another issue or pull request mentions this one, in the same repository or in another. With `link_cross_references=True`, the event is linked (qualifier `source`) to the item that made the reference, and the referenced issue gets an object-to-object relation `referenced_by` to it, at the time of the reference. If that item is part of the extraction, the link goes to its `issue` object. Otherwise (another repository, or this repository but not extracted, for example still open) it becomes a lightweight `external_issue` object with the fields that come with the reference: repository, number, kind (issue or pull request), URL, title, state, opening, closing and merge times, and its author (object-to-object relation `created`). The state and closing time are as seen at extraction time. No other repository is extracted. Set `link_cross_references=False` (with `extended_attributes=False` and `deduplicate_commits=False`) to reproduce the output of PyStack't 0.1.0.
 
 ### Speed and robustness
 - Issues are read from the issue listing, without one extra request per issue, and lists are requested 100 items per page. One GitHub client is reused for all requests. This needs about a third of the requests of PyStack't 0.1.0, with the same output.

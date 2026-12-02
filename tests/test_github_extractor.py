@@ -45,6 +45,13 @@ ISSUES = [
     ]),
     issue(3, "2024-02-01T00:00:00Z", [
         {"event": "commented", "created_at": "2024-02-01T01:00:00Z", "actor": GONE},     # deleted account (404)
+        {"event": "cross-referenced", "created_at": "2024-02-01T01:30:00Z", "actor": BOB,
+         "source": {"issue": {"html_url": "https://github.com/other/repo/pull/9", "number": 9, "title": "Fix rendering",
+                    "state": "closed", "created_at": "2024-01-01T08:00:00Z", "closed_at": "2024-01-01T20:00:00Z",
+                    "user": BOB, "pull_request": {"merged_at": "2024-01-01T20:00:00Z"}, "repository": {"full_name": "other/repo"}}}},   # the same external PR as on #2: one object
+        {"event": "cross-referenced", "created_at": "2024-02-01T01:40:00Z", "actor": ALICE,
+         "source": {"issue": {"html_url": "https://github.com/owner/repo/issues/99", "number": 99, "state": "open",
+                               "repository": {"full_name": "owner/repo"}}}},   # in this repository, not extracted
         {"event": "closed", "created_at": "2024-02-01T02:00:00Z", "actor": ALICE, "state_reason": "not_planned"},
     ]),
     issue(2, "2024-01-02T00:00:00Z", [
@@ -53,13 +60,18 @@ ISSUES = [
         {"event": "reviewed", "submitted_at": "2024-01-02T01:00:00Z", "user": BOB, "state": "approved",
          "author_association": "MEMBER"},
         {"event": "cross-referenced", "created_at": "2024-01-02T02:00:00Z", "actor": BOB,
-         "source": {"issue": {"html_url": "https://github.com/other/repo/pull/9"}}},
+         "source": {"issue": {"html_url": "https://github.com/other/repo/pull/9", "number": 9, "title": "Fix rendering",
+                    "state": "closed", "created_at": "2024-01-01T08:00:00Z", "closed_at": "2024-01-01T20:00:00Z",
+                    "user": BOB, "pull_request": {"merged_at": "2024-01-01T20:00:00Z"}, "repository": {"full_name": "other/repo"}}}},
         {"event": "milestoned", "created_at": "2024-01-02T03:00:00Z", "actor": ALICE, "milestone": {"title": "v1"}},
         {"event": "merged", "created_at": "2024-01-02T04:00:00Z", "actor": ALICE, "commit_id": "fff"},
         {"event": "closed", "created_at": "2024-01-02T04:00:00Z", "actor": ALICE, "commit_id": "fff"},
     ], pull_request={"url": "x"}),
     issue(1, "2024-01-01T00:00:00Z", [
         commit("abc", "2024-01-01T12:00:00Z"),   # the same commit as in #2
+        {"event": "cross-referenced", "created_at": "2024-01-02T05:00:00Z", "actor": ALICE,
+         "source": {"issue": {"html_url": "https://github.com/owner/repo/pull/2", "number": 2,
+                              "repository": {"full_name": "owner/repo"}}}},   # made by #2, which is extracted
         {"event": "closed", "created_at": "2024-01-03T00:00:00Z", "actor": ALICE},
     ], pull_request={"url": "y"}, milestone={"title": "v1"}, state_reason="completed"),
 ]
@@ -150,14 +162,38 @@ class ExtractorTest(unittest.TestCase):
         self.assertNotIn("user:4", users)
 
     def test_deleted_account_keeps_the_issue(self):
-        self.assertEqual(rows(self.db, "select count(*) from main.events where description like '%(#3)%'"), [(2,)])
+        self.assertEqual(rows(self.db, "select count(*) from main.events where description like '%(#3)%'"), [(4,)])
         login = rows(self.db, """select v.attribute_value from main.object_attribute_values v join main.objects o
             on o.id = v.object_id join main.object_attributes a on a.id = v.object_attribute_id
             where o.description = 'user:3' and a.description = 'login'""")
         self.assertEqual(login, [("gone",)])
 
+    def test_cross_references_link_to_the_referencing_item(self):
+        links = rows(self.db, """select t.description || ' ' || e.description, o.description from main.event_to_object l
+            join main.relation_qualifiers q on q.id = l.qualifier_id and q.description = 'source'
+            join main.events e on e.id = l.event_id join main.event_types t on t.id = e.event_type_id
+            join main.objects o on o.id = l.object_id order by 1, 2""")
+        self.assertEqual(sorted(d for _, d in links), ["#2", "external:other/repo#9", "external:other/repo#9", "external:owner/repo#99"])
+        external = dict(rows(self.db, """select a.description, v.attribute_value from main.object_attribute_values v
+            join main.object_attributes a on a.id = v.object_attribute_id join main.objects o on o.id = v.object_id
+            where o.description = 'external:other/repo#9'"""))
+        self.assertEqual(external["repository"], "other/repo")
+        self.assertEqual(external["kind"], "pull_request")
+        self.assertEqual(external["merged_at"], "2024-01-01T20:00:00Z")
+        author = rows(self.db, """select u.description from main.object_to_object r join main.objects o on o.id = r.source_object_id
+            join main.objects u on u.id = r.target_object_id join main.relation_qualifiers q on q.id = r.qualifier_id
+            where o.description = 'external:other/repo#9' and q.description = 'created'""")
+        self.assertEqual(author, [("user:2",)])
+        referenced = rows(self.db, """select count(*) from main.object_to_object r join main.relation_qualifiers q
+            on q.id = r.qualifier_id where q.description = 'referenced_by'""")
+        self.assertEqual(referenced, [(4,)])
+
     def test_compatibility_switches(self):
-        db = extract(tempfile.mkdtemp(), extended_attributes=False, deduplicate_commits=False)
+        db = extract(tempfile.mkdtemp(), extended_attributes=False, deduplicate_commits=False, link_cross_references=False)
+        types = {t for t, in rows(db, "select description from main.object_types")}
+        self.assertEqual(types, {"issue", "user", "team", "commit"})
+        qualifiers = {q for q, in rows(db, "select description from main.relation_qualifiers")}
+        self.assertNotIn("source", qualifiers)
         names = {a for a, in rows(db, "select distinct description from main.event_attributes")}
         self.assertEqual(names, {"author_association"})
         commits = rows(db, """select count(*) from main.objects o join main.object_types t on t.id = o.object_type_id

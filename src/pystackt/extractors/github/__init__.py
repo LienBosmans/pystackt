@@ -32,7 +32,12 @@ from pystackt.extractors.github.map_data import (  # maps the data extracted via
     _get_object_user, 
     _link_object_to_object, 
     _new_timeline_event,
-    _new_object_commit
+    _new_object_commit,
+    _nested,
+    _source_repository,
+    _number_from_url,
+    _get_object_external_issue,
+    _link_cross_reference
 )
 
 from pystackt.extractors.github.output_data import (   # converts custom class objects to dataframes (polars)
@@ -43,7 +48,8 @@ from pystackt.extractors.github.output_data import (   # converts custom class o
 def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                    max_issues:int,save_after_num_issues:int=5000,
                    quack_db:str="./quack.duckdb",schema:str="main",
-                   only_closed:bool=True,extended_attributes:bool=True,deduplicate_commits:bool=True):
+                   only_closed:bool=True,extended_attributes:bool=True,deduplicate_commits:bool=True,
+                   link_cross_references:bool=True):
     """
     Uses Github access token to extract event data related from issues in specified GitHub repository (`repo_owner`/`repo_name`),
     and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed
@@ -52,7 +58,9 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 
     `extended_attributes` keeps label names, review states, cross-reference sources, commit ids, state reasons and
     milestone titles as event attributes (see `EXTENDED_EVENT_ATTRIBUTES`). `deduplicate_commits` creates one commit
-    object per sha, also when the same commit appears in several issues. Set both to False to reproduce the output
+    object per sha, also when the same commit appears in several issues. `link_cross_references` links every
+    `cross-referenced` event to the issue or pull request that made the reference: an extracted `issue`, or else an
+    `external_issue` object (another repository, or not extracted). Set all three to False to reproduce the output
     of PyStack't 0.1.0.
     An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed again.
     """
@@ -84,6 +92,9 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 
     existing_users = {} # aditional dictionary used to check if a user already exists as an object
     existing_commits = {} if deduplicate_commits else None # sha -> commit object, used to create one object per commit
+    issue_objects = {}          # issue number -> issue object, to link cross-references within the repository
+    external_issues = {}        # url -> external_issue object
+    pending_references = {}     # event id -> (event, referenced issue object, source payload), resolved after the loop
 
     event_types = {}
     events = {}
@@ -105,7 +116,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 
     # dictionaries that grow while an issue is mapped; used to undo a partially mapped issue
     growing_tables = [objects,object_attribute_values,existing_users,event_types,events,event_attributes,
-                      event_attribute_values,event_to_object,object_to_object,event_to_object_attribute_value]
+                      event_attribute_values,event_to_object,object_to_object,event_to_object_attribute_value,
+                      object_types,object_attributes,relation_qualifiers,issue_objects,external_issues,pending_references]
     if existing_commits is not None:
         growing_tables.append(existing_commits)
 
@@ -121,6 +133,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
         try:
             # new "issue" object with attributes
             issue_object = _new_object_issue(issue_data,object_types,objects,object_attributes,object_attribute_values)
+            issue_objects[issue_number] = issue_object
 
             # new "created" event
             created_event = _new_event_created(issue_data,event_types,events,event_attributes,event_attribute_values)
@@ -149,6 +162,17 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                 if new_event is not None:
                     # link "issue" object to new event
                     _link_event_to_object(new_event,issue_object,'timeline_event',new_event.event_type_description,relation_qualifiers,event_to_object)
+
+                    source = _nested(timeline_event_data,'source','issue')
+                    if link_cross_references and new_event.event_type_description == "cross-referenced" and source:
+                        if _source_repository(source) == f"{repo_owner}/{repo_name}":
+                            # the referencing item may be extracted later (items are processed newest first)
+                            pending_references[new_event.id] = (new_event,issue_object,source)
+                        else:
+                            source_object = _get_object_external_issue(source,external_issues,object_types,objects,object_attributes,
+                                                                       object_attribute_values,existing_users,relation_qualifiers,
+                                                                       object_to_object,GITHUB_ACCESS_TOKEN)
+                            _link_cross_reference(new_event,issue_object,source_object,relation_qualifiers,event_to_object,object_to_object)
 
                     if new_event.event_type_description == "committed":
                         # create new commit object
@@ -232,6 +256,16 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
             )
 
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Data extraction done! (Final percentage can differ from 100% since it's calculated based on the initial estimate of the number of issues.)")
+
+    # cross-references made by items of this repository: link to the extracted item, or to an external_issue object
+    for new_event,issue_object,source in pending_references.values():
+        number = source.get('number') or _number_from_url(source.get('html_url'))
+        source_object = issue_objects.get(number)
+        if source_object is None:
+            source_object = _get_object_external_issue(source,external_issues,object_types,objects,object_attributes,
+                                                       object_attribute_values,existing_users,relation_qualifiers,
+                                                       object_to_object,GITHUB_ACCESS_TOKEN)
+        _link_cross_reference(new_event,issue_object,source_object,relation_qualifiers,event_to_object,object_to_object)
 
     ## Store the result (includes print statements)
     _store_result(

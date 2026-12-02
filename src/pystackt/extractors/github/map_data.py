@@ -377,3 +377,100 @@ def _link_object_to_object(from_object:Object,to_object:Object,timestamp,qualifi
     object_to_object[new_link.id] = new_link
 
     return  new_link
+
+
+# ---------- cross-references (link_cross_references=True) ----------------------------------------------------------
+# The issue or pull request that mentions an extracted issue is in the payload of the `cross-referenced` event
+# (`source.issue`). If it is part of the extraction, the event is linked to its `issue` object. Otherwise (another
+# repository, or this repository but not extracted, for example still open) it becomes a lightweight object of type
+# `external_issue`, with the fields that come with the reference. Object types, attributes and qualifiers are created
+# on first use, so that the output without cross-references is unchanged.
+
+EXTERNAL_ISSUE_ATTRIBUTES = [  # attribute, datatype, value from the `source.issue` payload
+    ('repository', 'varchar', lambda s: _source_repository(s)),
+    ('number', 'integer', lambda s: s.get('number') or _number_from_url(s.get('html_url'))),
+    ('kind', 'varchar', lambda s: 'pull_request' if (s.get('pull_request') or '/pull/' in (s.get('html_url') or '')) else 'issue'),
+    ('url', 'varchar', lambda s: s.get('html_url')),
+    ('title', 'varchar', lambda s: s.get('title')),
+    ('state', 'varchar', lambda s: s.get('state')),
+    ('opened_at', 'timestamp', lambda s: s.get('created_at')),
+    ('closed_at', 'timestamp', lambda s: s.get('closed_at')),
+    ('merged_at', 'timestamp', lambda s: _nested(s, 'pull_request', 'merged_at')),
+]
+
+
+def _source_repository(source:dict):
+    """`owner/name` of a referencing issue or pull request, from its payload or its URL."""
+    full_name = _nested(source, 'repository', 'full_name')
+    if full_name:
+        return full_name
+    parts = (source.get('html_url') or '').split('/')
+    return f"{parts[3]}/{parts[4]}" if len(parts) > 4 else None
+
+
+def _number_from_url(url):
+    try:
+        return int((url or '').rstrip('/').split('/')[-1])
+    except ValueError:
+        return None
+
+
+def _get_or_create_qualifier(name:str,relation_qualifiers:dict):
+    qualifier = relation_qualifiers.get(name)
+    if qualifier is None:
+        qualifier = RelationQualifier(name,'varchar')
+        relation_qualifiers[name] = qualifier
+    return qualifier
+
+
+def _get_object_external_issue(source:dict,external_issues:dict,object_types:dict,objects:dict,object_attributes:dict,
+                               object_attribute_values:dict,users:dict,relation_qualifiers:dict,object_to_object:dict,github_access_token:str) -> Object:
+    """Returns the `external_issue` object for a referencing issue or pull request outside the extraction (one per URL).
+    Its attributes come from the reference payload; `state` and `closed_at` are as seen at extraction time."""
+
+    url = source.get('html_url')
+    existing = external_issues.get(url)
+    if existing is not None:
+        return existing
+
+    object_type = object_types.get('external_issue')
+    if object_type is None:
+        object_type = ObjectType('external_issue')
+        object_types['external_issue'] = object_type
+    new_object = Object(object_type,f"external:{_source_repository(source)}#{source.get('number') or _number_from_url(url)}")
+    objects[new_object.id] = new_object
+    external_issues[url] = new_object
+
+    timestamp = source.get('created_at') or '1970-01-01T00:00:00Z'
+    for name,datatype,get_value in EXTERNAL_ISSUE_ATTRIBUTES:
+        value = get_value(source)
+        if value is None:
+            continue
+        key = f"external_issue:{name}"
+        attribute = object_attributes.get(key)
+        if attribute is None:
+            attribute = ObjectAttribute(object_type,name,datatype)
+            object_attributes[key] = attribute
+        value_row = ObjectAttributeValue(new_object,attribute,timestamp,value)
+        object_attribute_values[value_row.id] = value_row
+
+    author = source.get('user')
+    if isinstance(author,dict) and author.get('id') is not None:
+        author_object = _get_object_user(author,users,object_types,objects,object_attributes,object_attribute_values,github_access_token)
+        if author_object is not None:
+            _link_object_to_object(new_object,author_object,timestamp,'created',"created by",
+                                   {'created':_get_or_create_qualifier('created',relation_qualifiers)},object_to_object)
+
+    return new_object
+
+
+def _link_cross_reference(event:Event,issue_object:Object,source_object:Object,relation_qualifiers:dict,
+                          event_to_object:dict,object_to_object:dict) -> None:
+    """Links a `cross-referenced` event to the item that made the reference (qualifier `source`), and the referenced
+    issue to that item (object-to-object qualifier `referenced_by`, at the time of the reference)."""
+
+    qualifiers = {name:_get_or_create_qualifier(name,relation_qualifiers) for name in ('source','referenced_by')}
+    _link_event_to_object(event,source_object,'source',"referencing issue or pull request",qualifiers,event_to_object)
+    _link_object_to_object(issue_object,source_object,event.timestamp,'referenced_by',"referenced by",qualifiers,object_to_object)
+
+    return None
