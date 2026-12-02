@@ -1,18 +1,34 @@
+from functools import lru_cache
+
 from github import Github
 from github import Auth
 
-def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str):
-    '''Creates a connection to a Github repository defined by repo_owner/repo_name, 
-    using the github_access_token.'''
+# GitHub's maximum page size for list endpoints. PyGithub defaults to 30, which triples the number of
+# requests for the issue listing and for every timeline longer than 30 events. Pages are still returned
+# in server order, so the data are identical.
+PER_PAGE = 100
+
+
+@lru_cache(maxsize=None)
+def _github_client(github_access_token:str) -> Github:
+    '''Returns one PyGithub client per access token. Re-using the client avoids setting up a new
+    connection for every user lookup and keeps a single view of the rate limit.'''
 
     auth = Auth.Token(github_access_token)
-    g = Github(auth=auth)
+    return Github(auth=auth, per_page=PER_PAGE)
+
+
+def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str):
+    '''Creates a connection to a Github repository defined by repo_owner/repo_name,
+    using the github_access_token.'''
+
+    g = _github_client(github_access_token)
     repo = g.get_repo(f"{repo_owner}/{repo_name}")
 
     return repo
 
 def _get_issues(repo,max_issues:int=10,only_closed:bool=True):
-    '''Get the last (order by creation date) `num_issues` issues from 
+    '''Get the last (order by creation date) `num_issues` issues from
     the given Github repository. By default the last 10 closed issues are returned.
     If num_isses is None, then all issues are returned.'''
 
@@ -20,12 +36,12 @@ def _get_issues(repo,max_issues:int=10,only_closed:bool=True):
         state = 'closed'
     else:
         state = 'all'
-    
+
     issues = repo.get_issues(state=state , sort='created', direction='desc')
     # num_issues = issues.totalCount    # bug in PyGithub, totalCount returns 0
     estimated_num_issues = int(issues[0].number) # works because sorted desc
-    
-    if max_issues is not None: 
+
+    if max_issues is not None:
         issues = issues[:max_issues]
         issue_count = min(max_issues, estimated_num_issues)
     else:
@@ -33,16 +49,26 @@ def _get_issues(repo,max_issues:int=10,only_closed:bool=True):
 
     return issues,issue_count
 
+def _get_issue_data(issue) -> dict:
+    '''Returns the issue data as delivered by the issue listing.
+    For an issue that comes from a listing, `issue.raw_data` first sends `GET /issues/{number}` to "complete"
+    the object, although the listing already contains every field the mapper reads. Reading the listing
+    payload saves one request per issue. Falls back to `raw_data` for objects without a listing payload.'''
+
+    listing_payload = getattr(issue, "_rawData", None)
+    if listing_payload:
+        return listing_payload
+    return issue.raw_data
+
 def _get_events(issue):
-    
+
     events = issue.get_timeline()
 
     return events
 
 def _get_user_data(user_id,github_access_token:str):
 
-    auth = Auth.Token(github_access_token)
-    g = Github(auth=auth)
+    g = _github_client(github_access_token)
     user = g.get_user_by_id(user_id)
     user_data = user.raw_data
 

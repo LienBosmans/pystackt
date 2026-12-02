@@ -11,6 +11,7 @@ from pystackt.utils import (
 from pystackt.extractors.github.get_data import (  # uses the PyGithub Python library to access the GitHub REST API to get the data
     _connect_to_github_repo,
     _get_issues,
+    _get_issue_data,
     _get_events
 )
 
@@ -99,7 +100,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     seconds_done = 0
     start_time = time.time()
     for issue in issues:
-        issue_data = issue.raw_data
+        issue_data = _get_issue_data(issue)
         issue_number = issue_data.get('number')
         
         try:
