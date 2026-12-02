@@ -191,6 +191,45 @@ class BatchProfileTest(unittest.TestCase):
                 seen.append(event)
         self.assertEqual(seen, ["first"])
 
+    def test_refused_graphql_falls_back_to_rest(self):
+        """A token that GraphQL does not accept gives the same profiles, through GET /user/{id}. GitHub refuses either
+        with an HTTP error or with HTTP 200, INSUFFICIENT_SCOPES and no data."""
+        test = self
+
+        def http_error():
+            raise GithubException(403, {"message": "Resource not accessible by personal access token"}, None)
+
+        def scope_error():
+            return {}, {"data": None, "errors": [{"type": "INSUFFICIENT_SCOPES", "message": "missing scope"}]}
+
+        for refusal in (http_error, scope_error):
+            get_data._reset_profile_cache()
+            self.posts.clear()
+            self.rest.clear()
+
+            class Requester:
+                graphql_url = "https://api.github.com/graphql"
+
+                def requestJsonAndCheck(self, verb, url, input=None, refusal=refusal):
+                    test.posts.append(input["variables"]["ids"])
+                    return refusal()
+
+            class Client:
+                requester = Requester()
+
+                def get_user_by_id(self, user_id):
+                    test.rest.append(user_id)
+                    return SimpleNamespace(raw_data=dict(PROFILES[user_id]))
+
+            client = Client()
+            with patch.object(get_data, "_github_client", lambda token: client):
+                get_data._register_accounts({"user": dict(ALICE, node_id="N1")},
+                                            [SimpleNamespace(raw_data={"event": "commented", "actor": dict(BOB, node_id="N2")})])
+                self.assertEqual(get_data._get_user_data(1, "token"), PROFILES[1], refusal.__name__)
+                self.assertEqual(get_data._get_user_data(2, "token"), PROFILES[2], refusal.__name__)
+            self.assertEqual(len(self.posts), 1, refusal.__name__)   # one GraphQL attempt for the batch, not one per account
+            self.assertEqual(self.rest, [1, 2], refusal.__name__)
+
 
 class ExtractorTest(unittest.TestCase):
     def setUp(self):
