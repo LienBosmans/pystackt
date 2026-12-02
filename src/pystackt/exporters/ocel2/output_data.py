@@ -1,22 +1,78 @@
+import sqlite3
 import duckdb
+
+
+def _sqlite_column_definitions(table_name:str,columns:list) -> str:
+    """Returns the column definitions of an OCEL 2.0 table in SQLite, with the keys the OCEL 2.0 relational format
+    declares: primary keys on events, objects and type maps, and foreign keys from every table to the event,
+    object and type-map tables. `columns` is a list of (name, datatype) as stored in DuckDB."""
+
+    datatype = {name:dtype for name,dtype in columns}
+    names = [name for name,_ in columns]
+    plain = lambda name: f'"{name}" {datatype[name]}'
+
+    if table_name in ('event_map_type','object_map_type'):
+        return "ocel_type TEXT PRIMARY KEY, ocel_type_map TEXT NOT NULL UNIQUE"
+    if table_name in ('event','object'):
+        return f"ocel_id TEXT PRIMARY KEY, ocel_type TEXT NOT NULL REFERENCES {table_name}_map_type(ocel_type)"
+    if table_name == 'event_object':
+        return ("ocel_event_id TEXT NOT NULL REFERENCES event(ocel_id), "
+                "ocel_object_id TEXT NOT NULL REFERENCES object(ocel_id), "
+                "ocel_qualifier TEXT NOT NULL, PRIMARY KEY (ocel_event_id, ocel_object_id, ocel_qualifier)")
+    if table_name == 'object_object':
+        return ("ocel_source_id TEXT NOT NULL REFERENCES object(ocel_id), "
+                "ocel_target_id TEXT NOT NULL REFERENCES object(ocel_id), "
+                "ocel_qualifier TEXT NOT NULL, PRIMARY KEY (ocel_source_id, ocel_target_id, ocel_qualifier)")
+
+    definitions = []
+    for name in names:
+        if name == 'ocel_id' and table_name.startswith('event_'):
+            definitions.append("ocel_id TEXT PRIMARY KEY REFERENCES event(ocel_id)")
+        elif name == 'ocel_id':
+            definitions.append("ocel_id TEXT NOT NULL REFERENCES object(ocel_id)")
+        elif name == 'ocel_time':
+            definitions.append("ocel_time TIMESTAMP NOT NULL")
+        elif name == 'ocel_changed_field':
+            definitions.append("ocel_changed_field TEXT")
+        else:
+            definitions.append(plain(name))
+    return ", ".join(definitions)
+
 
 def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2",sqlite_db:str="./ocel2.sqlite"):
     """Copies the tables inside `quack_schema` of DuckDB database `quack_db` into a (new) SQLite database `sqlit_db`.
-    Note that tables in `sqlite_db` will be overwritten if they already exist, but tables will not be deleted.
-    It is therefore recommended to always create a new SQLite database file."""
+    Tables are created with the primary and foreign keys of the OCEL 2.0 relational format, which tools such as
+    PM4Py validate. Note that tables in `sqlite_db` will be overwritten if they already exist, but other tables
+    will not be deleted. It is therefore recommended to always create a new SQLite database file."""
 
-    attach_sql_sql = f"ATTACH '{sqlite_db}' as sqlite_db (TYPE sqlite);"
-    get_tables_sql = f"SELECT table_name FROM information_schema.tables WHERE table_schema = '{quack_schema}'"
+    get_columns_sql = (f"SELECT table_name, column_name, data_type FROM information_schema.columns "
+                       f"WHERE table_schema = '{quack_schema}' ORDER BY table_name, ordinal_position")
 
     with duckdb.connect(quack_db) as quack:
-        quack.sql(attach_sql_sql)
+        columns = {}
+        for table_name,column_name,data_type in quack.sql(get_columns_sql).fetchall():
+            columns.setdefault(table_name,[]).append((column_name,data_type))
 
-        tables = quack.sql(get_tables_sql).df()
-        tables = tables['table_name'].tolist()
+    # 1. Declare the tables, with keys, in SQLite
+    with sqlite3.connect(sqlite_db) as lite:
+        for table_name,table_columns in columns.items():
+            lite.execute(f'DROP TABLE IF EXISTS "{table_name}"')
+            lite.execute(f'CREATE TABLE "{table_name}" ({_sqlite_column_definitions(table_name,table_columns)})')
+    lite.close()
 
-        for table_name in tables:
-            # copy_table_sql = f"COPY {quack_schema}.{table_name} TO sqlite_db (FORMAT sqlite, TABLE '{table_name}');"
-            copy_table_sql = f"CREATE OR REPLACE TABLE sqlite_db.{table_name} AS SELECT * FROM {quack_schema}.{table_name};"
-            quack.sql(copy_table_sql)
+    # 2. Fill them from DuckDB
+    with duckdb.connect(quack_db) as quack:
+        quack.sql(f"ATTACH '{sqlite_db}' as sqlite_db (TYPE sqlite);")
+        for table_name,table_columns in columns.items():
+            column_list = ", ".join(f'"{name}"' for name,_ in table_columns)
+            quack.sql(f'INSERT INTO sqlite_db."{table_name}" ({column_list}) SELECT {column_list} FROM {quack_schema}."{table_name}";')
+        quack.sql("DETACH sqlite_db;")
+
+    # 3. Check that every reference resolves
+    with sqlite3.connect(sqlite_db) as lite:
+        broken = lite.execute("PRAGMA foreign_key_check").fetchall()
+    lite.close()
+    if broken:
+        print(f"WARNING: {len(broken)} rows in {sqlite_db} reference a missing event, object or type, for example {broken[0]}.")
 
     return None

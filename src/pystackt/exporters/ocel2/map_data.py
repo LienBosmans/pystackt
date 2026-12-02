@@ -1,5 +1,12 @@
 import duckdb
 
+
+def _ocel2_type_map(column:str) -> str:
+    """SQL expression that turns an event or object type name into a name that is safe for a table name
+    (`event_<type_map>`, `object_<type_map>`). The type name itself (`ocel_type`) is kept as in the source."""
+    return f"lower(replace(replace({column},' ','_'),'-','_'))"
+
+
 def _create_ocel2_table(table_name:str,table_columns:list[str],sql_query:str,quack_db:str="./quack.duckdb",schema_out:str="ocel2"):
     """Creates `table_name` in `schema_out` of the DuckDB database `quack_db` 
     with columns defined in `table_columns` using the `sql_query` to generate the data."""
@@ -25,7 +32,7 @@ def _ocel2_event(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:s
     sql_query = """--sql
         select
             events.id as ocel_id,
-            lower(replace(replace(event_types.description,' ','_'),'-','_')) as ocel_type
+            event_types.description as ocel_type
         from
             """ + f"{schema_in}.events" + """--sql
             left join """ + f"{schema_in}.event_types" + """--sql
@@ -45,8 +52,8 @@ def _ocel2_event_map_type(quack_db:str="./quack.duckdb",schema_in:str="main",sch
     # Prepare OCEL 2.0 table
     sql_query = """--sql
         select
-            lower(replace(replace(description,' ','_'),'-','_')) as ocel_type,
-            lower(replace(replace(description,' ','_'),'-','_')) as ocel_type_map
+            description as ocel_type,
+            """ + _ocel2_type_map("description") + """ as ocel_type_map
         from
             """ + schema_in + ".event_types"
 
@@ -62,7 +69,7 @@ def _ocel2_event_object(quack_db:str="./quack.duckdb",schema_in:str="main",schem
 
     # Prepare OCEL 2.0 table
     sql_query = """--sql
-        select
+        select distinct -- OCEL 2.0 allows each (event, object, qualifier) triple once
             event_to_object.event_id as ocel_event_id,
             event_to_object.object_id as ocel_object_id,
             qualifiers.description as ocel_qualifier
@@ -122,7 +129,7 @@ def _ocel2_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:
     sql_query = """--sql
         select
             objects.id as ocel_id,
-            lower(replace(replace(object_types.description,' ','_'),'-','_')) as ocel_type
+            object_types.description as ocel_type
         from
             """ + f"{schema_in}.objects" + """--sql
             left join """ + f"{schema_in}.object_types" + """--sql
@@ -142,8 +149,8 @@ def _ocel2_object_map_type(quack_db:str="./quack.duckdb",schema_in:str="main",sc
     # Prepare OCEL 2.0 table
     sql_query = """--sql
         select
-            lower(replace(replace(description,' ','_'),'-','_')) as ocel_type,
-            lower(replace(replace(description,' ','_'),'-','_')) as ocel_type_map
+            description as ocel_type,
+            """ + _ocel2_type_map("description") + """ as ocel_type_map
         from
             """ + f"{schema_in}.object_types"
 
@@ -261,14 +268,15 @@ def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str
     map_types = _get_map_types(quack_db,schema_out,is_event)
 
     for ocel_type in map_types:
-        if is_event:
-            table_prefix = "event_"
-            sql_get_unpivoted_data = _get_event_type_unpivoted(schema_in)
-            table_columns = ['ocel_id VARCHAR','ocel_time TIMESTAMP']
-        else:
-            table_prefix = "object_"
-            sql_get_unpivoted_data = _get_object_type_unpivoted(schema_in)
-            table_columns = ['ocel_id VARCHAR','ocel_time TIMESTAMP','ocel_changed_field VARCHAR']
+        if not is_event:
+            # objects need an initial row each, plus change rows; see `_ocel2_object_type_table`
+            attribute_columns = _get_attributes(ocel_type,is_event,quack_db,schema_in,schema_out)
+            _ocel2_object_type_table(ocel_type,attribute_columns,quack_db,schema_in,schema_out)
+            continue
+
+        table_prefix = "event_"
+        sql_get_unpivoted_data = _get_event_type_unpivoted(schema_in)
+        table_columns = ['ocel_id VARCHAR','ocel_time TIMESTAMP']
 
         table_name = table_prefix + ocel_type
         attribute_columns = _get_attributes(ocel_type,is_event,quack_db,schema_in,schema_out)
@@ -311,4 +319,82 @@ def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str
         # Write OCEL 2.0 table
         _create_ocel2_table(table_name,table_columns,sql_query,quack_db,schema_out)
     
+    return None
+
+
+def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+    """Creates the OCEL 2.0 `object_<type>` table for one object type.
+
+    OCEL 2.0 expects one *initial* row per object, with `ocel_changed_field` NULL, that holds the initial
+    attribute values; later rows record changes, with `ocel_changed_field` naming the changed attribute.
+    The initial row holds the earliest value of every attribute and is timed at the earliest attribute timestamp
+    of the object (1970-01-01 when no timestamp is known). A change row is written for every later value
+    that differs from the previous value of the same attribute. Objects without attributes still get an
+    initial row, so that every object exists for tools that build objects from these rows (for example PM4Py)."""
+
+    initial_columns = ""
+    change_columns = ""
+    for column_name,datatype in attribute_columns:
+        initial_columns += f",\n                max(case when attribute_name = '{column_name}' and value_rank = 1 then attribute_value end)::{datatype} as {column_name}"
+        change_columns += f",\n                (case when attribute_name = '{column_name}' then attribute_value end)::{datatype} as {column_name}"
+
+    sql_query = """--sql
+        with object_values as (
+            select
+                objects.id as ocel_id,
+                coalesce(object_attribute_values.timestamp, make_date(1970,1,1)::datetime) as value_time,
+                object_attribute_values.id as value_id,
+                object_attributes.description as attribute_name,
+                object_attribute_values.attribute_value as attribute_value
+            from
+                """ + f"{schema_in}.objects as objects" + """--sql
+                inner join """ + f"{schema_in}.object_types as object_types" + """--sql
+                    on objects.object_type_id = object_types.id
+                left join """ + f"{schema_in}.object_attribute_values as object_attribute_values" + """--sql
+                    on objects.id = object_attribute_values.object_id
+                left join """ + f"{schema_in}.object_attributes as object_attributes" + """--sql
+                    on object_attributes.id = object_attribute_values.object_attribute_id
+            where
+                """ + _ocel2_type_map("object_types.description") + f" = '{ocel_type}'" + """--sql
+        ),
+        ranked_values as (
+            select
+                *,
+                row_number() over (partition by ocel_id, attribute_name order by value_time, value_id) as value_rank,
+                lag(attribute_value) over (partition by ocel_id, attribute_name order by value_time, value_id) as previous_value
+            from
+                object_values
+        ),
+        initial_rows as (
+            select
+                ocel_id,
+                coalesce(min(case when attribute_name is not null then value_time end), make_date(1970,1,1)::datetime) as ocel_time,
+                null::varchar as ocel_changed_field""" + initial_columns + """
+            from
+                ranked_values
+            group by
+                ocel_id
+        ),
+        change_rows as (
+            select
+                ocel_id,
+                value_time as ocel_time,
+                attribute_name as ocel_changed_field""" + change_columns + """
+            from
+                ranked_values
+            where
+                value_rank > 1
+                and attribute_value is distinct from previous_value
+        )
+
+        select * from initial_rows
+        union all
+        select * from change_rows
+    """
+
+    table_columns = ['ocel_id VARCHAR','ocel_time TIMESTAMP','ocel_changed_field VARCHAR']
+    table_columns += [column_name + ' ' + datatype.upper() for column_name,datatype in attribute_columns]
+
+    _create_ocel2_table("object_" + ocel_type,table_columns,sql_query,quack_db,schema_out)
+
     return None
