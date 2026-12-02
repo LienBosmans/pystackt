@@ -5,6 +5,7 @@ import itertools                                    # Used to read the issue lis
 from concurrent.futures import ThreadPoolExecutor   # Used to fetch timelines ahead (prefetch_workers > 0).
 from datetime import datetime                       # Used to provide feedback on how long data extraction is taking.
 from github.GithubException import GithubException  # Used to skip issues instead of failing in case of unexpected GitHub API status response
+import functools, gc                                # Used to run the cyclic garbage collector less often while mapping.
 
 from pystackt.utils import (
     _clear_schema
@@ -52,6 +53,29 @@ from pystackt.extractors.github.output_data import (   # converts custom class o
     _extract_dataframe
 )
 
+# Gen-0 threshold of Python's cyclic garbage collector during an extraction (Python's default is 700).
+GC_THRESHOLD = 100_000
+
+def _fewer_gc_passes(function):
+    """Runs `function` with a higher gen-0 threshold for the cyclic garbage collector, restored afterwards.
+    An extraction creates hundreds of thousands of long-lived records but no reference cycles; with the default
+    threshold the collector runs every 700 new objects and keeps traversing all records made so far. Garbage cycles
+    are still collected, only less often. A collector that was switched off (threshold 0) is left off."""
+
+    @functools.wraps(function)
+    def wrapper(*args,**kwargs):
+        threshold = gc.get_threshold()
+        if threshold[0]:
+            gc.set_threshold(max(threshold[0],GC_THRESHOLD),*threshold[1:])
+        try:
+            return function(*args,**kwargs)
+        finally:
+            gc.set_threshold(*threshold)
+
+    return wrapper
+
+
+@_fewer_gc_passes
 def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                    max_issues:int,save_after_num_issues:int=5000,
                    quack_db:str="./quack.duckdb",schema:str="main",
