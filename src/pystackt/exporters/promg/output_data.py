@@ -3,11 +3,9 @@ import duckdb
 
 def _create_folder_structure(dataset_name:str='stackt',parent_folder:str='./promg_export') -> None:
     """Creates `data` and `json_files` folders inside `parent_folder` to store the export files to PromG."""
-    for folder in [f"{parent_folder}/{dataset_name}",f"{parent_folder}/{dataset_name}/data",f"{parent_folder}/{dataset_name}/json_files"]:
+    for folder in [f"{parent_folder}/{dataset_name}/data",f"{parent_folder}/{dataset_name}/json_files"]:
         try:
-            os.mkdir(folder)
-        except FileExistsError:
-            pass
+            os.makedirs(folder, exist_ok=True)   # also creates `parent_folder` itself when it does not exist yet
         except Exception as e:
             print(f"An error occured when attempting to create folder structure inside {parent_folder}: {e}")
 
