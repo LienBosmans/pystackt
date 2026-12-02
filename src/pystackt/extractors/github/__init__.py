@@ -43,15 +43,16 @@ from pystackt.extractors.github.output_data import (   # converts custom class o
 def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                    max_issues:int,save_after_num_issues:int=5000,
                    quack_db:str="./quack.duckdb",schema:str="main",
-                   extended_attributes:bool=True):
+                   only_closed:bool=True,extended_attributes:bool=True,deduplicate_commits:bool=True):
     """
     Uses Github access token to extract event data related from issues in specified GitHub repository (`repo_owner`/`repo_name`),
-    and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed.
-    If max_issues is None, all issues are returned.
+    and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed
+    (or, with `only_closed=False`, the most recent issues in any state). If max_issues is None, all issues are returned.
     Progress updates will be printed every 1% progress and every 5 minutes.
 
     `extended_attributes` keeps label names, review states, cross-reference sources, commit ids, state reasons and
-    milestone titles as event attributes (see `EXTENDED_EVENT_ATTRIBUTES`). Set it to False to reproduce the output
+    milestone titles as event attributes (see `EXTENDED_EVENT_ATTRIBUTES`). `deduplicate_commits` creates one commit
+    object per sha, also when the same commit appears in several issues. Set both to False to reproduce the output
     of PyStack't 0.1.0.
     An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed again.
     """
@@ -82,6 +83,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     object_attribute_values = {}
 
     existing_users = {} # aditional dictionary used to check if a user already exists as an object
+    existing_commits = {} if deduplicate_commits else None # sha -> commit object, used to create one object per commit
 
     event_types = {}
     events = {}
@@ -98,12 +100,14 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     print("Status updates will be displayed every 1% progress and every 5 minutes. While you wait, you can read about GitHub API rate limits here: https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api")
 
     # get list of issues
-    issues,num_issues = _get_issues(repo,max_issues)
+    issues,num_issues = _get_issues(repo,max_issues,only_closed)
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Starting data extraction for approximately {num_issues} issues ...")
 
     # dictionaries that grow while an issue is mapped; used to undo a partially mapped issue
     growing_tables = [objects,object_attribute_values,existing_users,event_types,events,event_attributes,
                       event_attribute_values,event_to_object,object_to_object,event_to_object_attribute_value]
+    if existing_commits is not None:
+        growing_tables.append(existing_commits)
 
     print_counter = 0
     perc_done = 0
@@ -148,7 +152,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 
                     if new_event.event_type_description == "committed":
                         # create new commit object
-                        commit_object = _new_object_commit(timeline_event_data,object_types,objects,object_attributes,object_attribute_values)
+                        commit_object = _new_object_commit(timeline_event_data,object_types,objects,object_attributes,object_attribute_values,existing_commits)
 
                         # link "commit" object to new event
                         _link_event_to_object(new_event,commit_object,'timeline_event',new_event.event_type_description,relation_qualifiers,event_to_object)

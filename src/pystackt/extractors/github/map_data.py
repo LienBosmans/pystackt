@@ -177,15 +177,25 @@ def _get_object_committer(user_data:dict,users:dict,object_types:dict,objects:di
             return new_object
         
 
-def _new_object_commit(commit_event_data:dict,object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict) -> Object:
+def _new_object_commit(commit_event_data:dict,object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict,existing_commits:dict=None) -> Object:
     '''Returns a new object of type `commit` and adds it to the objects dictionary.
-    Next, calls function `new_commit_attributes` to create and store its attributes.'''
+    Next, calls function `new_commit_attributes` to create and store its attributes.
+    If `existing_commits` (sha -> object) is given, a commit that was already seen (for example in another
+    pull request) is returned instead of creating a second object for the same sha.'''
 
-    description = f"sha:{commit_event_data.get('sha')}"
+    sha = commit_event_data.get('sha')
+    if existing_commits is not None and sha is not None:
+        existing_commit = existing_commits.get(sha)
+        if existing_commit is not None:
+            return existing_commit
+
+    description = f"sha:{sha}"
     object_type = object_types.get('commit')
 
     new_object = Object(object_type,description)
     objects[new_object.id] = new_object
+    if existing_commits is not None and sha is not None:
+        existing_commits[sha] = new_object
 
     _new_commit_attributes(new_object,commit_event_data,object_attributes,object_attribute_values)
 
