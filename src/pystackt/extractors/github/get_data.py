@@ -19,15 +19,18 @@ SECONDS_BETWEEN_REQUESTS = None
 @lru_cache(maxsize=None)
 def _github_client(github_access_token:str) -> Github:
     '''Returns one PyGithub client per access token. Re-using the client avoids setting up a new
-    connection for every user lookup and keeps a single view of the rate limit.'''
+    connection for every user lookup and keeps a single view of the rate limit.
+    The client is lazy: `get_repo` returns the repository without fetching it (`GET /repos/{owner}/{repo}`),
+    because only its URL is used. A user profile is still fetched when its `raw_data` is read.'''
 
     auth = Auth.Token(github_access_token)
-    return Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS)
+    return Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True)
 
 
 def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str):
     '''Creates a connection to a Github repository defined by repo_owner/repo_name,
-    using the github_access_token.'''
+    using the github_access_token. The repository is not fetched: a wrong name or a missing permission
+    shows up as a 404 on the first issue listing request instead.'''
 
     g = _github_client(github_access_token)
     repo = g.get_repo(f"{repo_owner}/{repo_name}")
@@ -60,10 +63,11 @@ def _get_issue_data(issue) -> dict:
     '''Returns the issue data as delivered by the issue listing.
     For an issue that comes from a listing, `issue.raw_data` first sends `GET /issues/{number}` to "complete"
     the object, although the listing already contains every field the mapper reads. Reading the listing
-    payload saves one request per issue. Falls back to `raw_data` for objects without a listing payload.'''
+    payload saves one request per issue. Falls back to `raw_data` for objects without a listing payload
+    (a lazy object created by `get_issue` only holds its url until it is completed).'''
 
     listing_payload = getattr(issue, "_rawData", None)
-    if listing_payload:
+    if listing_payload and "number" in listing_payload:
         return listing_payload
     return issue.raw_data
 

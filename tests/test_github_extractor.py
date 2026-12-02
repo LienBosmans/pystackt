@@ -108,6 +108,12 @@ class GetDataTest(unittest.TestCase):
                 raise AssertionError("would send an extra GET /issues/7")
         self.assertEqual(get_data._get_issue_data(ListedIssue()), {"number": 7})
 
+    def test_lazy_issue_is_completed(self):
+        class LazyIssue:
+            _rawData = {"url": "/repos/o/r/issues/7"}   # what a lazy client's get_issue(7) holds before completion
+            raw_data = {"number": 7, "url": "/repos/o/r/issues/7"}
+        self.assertEqual(get_data._get_issue_data(LazyIssue()), {"number": 7, "url": "/repos/o/r/issues/7"})
+
     def test_deleted_account_returns_none(self):
         class Client:
             def get_user_by_id(self, user_id):
