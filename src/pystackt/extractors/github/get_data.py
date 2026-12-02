@@ -2,6 +2,7 @@ from functools import lru_cache
 
 from github import Github
 from github import Auth
+from github.GithubException import UnknownObjectException
 
 # GitHub's maximum page size for list endpoints. PyGithub defaults to 30, which triples the number of
 # requests for the issue listing and for every timeline longer than 30 events. Pages are still returned
@@ -67,9 +68,14 @@ def _get_events(issue):
     return events
 
 def _get_user_data(user_id,github_access_token:str):
+    '''Returns the profile of a user account, or None if the account no longer exists
+    (deleted or suspended accounts still appear on timelines but return 404 on `/user/{id}`).'''
 
     g = _github_client(github_access_token)
-    user = g.get_user_by_id(user_id)
-    user_data = user.raw_data
+    try:
+        user = g.get_user_by_id(user_id)
+        user_data = user.raw_data
+    except UnknownObjectException:
+        return None
 
     return user_data

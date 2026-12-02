@@ -13,12 +13,13 @@ def _extract_dataframe(table:dict) -> pl.DataFrame:
 
     return df_records
 
-def _dataframe_to_persistent_duckdb(df_records:pl.DataFrame,table_name:str,duckdb_file_name,schema_name:str) -> None:
+def _dataframe_to_persistent_duckdb(df_records:pl.DataFrame,table_name:str,duckdb_file_name,schema_name:str,con=None) -> None:
     """Stores a dataframe in a duckdb table (in defined duckdb_file database).
-    Overwrites a table if it already exists."""
+    Overwrites a table if it already exists. Uses the open connection `con` if given."""
 
     # connect to DuckDB database
-    con = duckdb.connect(duckdb_file_name)
+    if con is None:
+        con = duckdb.connect(duckdb_file_name)
 
     # drop table if it already exists
     con.sql('''--sql

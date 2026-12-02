@@ -48,6 +48,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed.
     If max_issues is None, all issues are returned.
     Progress updates will be printed every 1% progress and every 5 minutes.
+
+    An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed again.
     """
 
     # Check if DuckDB database is available first. Don't connect to the database while the script is running!
@@ -95,6 +97,10 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     issues,num_issues = _get_issues(repo,max_issues)
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Starting data extraction for approximately {num_issues} issues ...")
 
+    # dictionaries that grow while an issue is mapped; used to undo a partially mapped issue
+    growing_tables = [objects,object_attribute_values,existing_users,event_types,events,event_attributes,
+                      event_attribute_values,event_to_object,object_to_object,event_to_object_attribute_value]
+
     print_counter = 0
     perc_done = 0
     seconds_done = 0
@@ -102,7 +108,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     for issue in issues:
         issue_data = _get_issue_data(issue)
         issue_number = issue_data.get('number')
-        
+        table_sizes = [len(table) for table in growing_tables]
+
         try:
             # new "issue" object with attributes
             issue_object = _new_object_issue(issue_data,object_types,objects,object_attributes,object_attribute_values)
@@ -167,11 +174,13 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                                     _link_object_to_object(issue_object,event_user_object,new_event.timestamp,key,None,relation_qualifiers,object_to_object)
         
         except GithubException as e:
-            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    ⚠️ Skipping issue #{issue_number} due to GitHub error: {e}")
+            _undo_partial_issue(growing_tables,table_sizes)
+            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    WARNING: Skipping issue #{issue_number} due to GitHub error: {e}")
             continue
 
         except Exception as e:
-            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    ⚠️ Skipping issue #{issue_number} due to unexpected error while processing: {e}")
+            _undo_partial_issue(growing_tables,table_sizes)
+            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    WARNING: Skipping issue #{issue_number} due to unexpected error while processing: {e}")
             continue
 
         # keep user informed about progress
@@ -261,11 +270,26 @@ def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_a
     
     _clear_schema(quack_db,schema)
 
-    for tbl in tables_to_store:
-        _dataframe_to_persistent_duckdb(
-            df_records=_extract_dataframe(tbl[1]),
-            table_name=tbl[0],
-            duckdb_file_name=quack_db,
-            schema_name=schema
-            )
-        print(f"    Table {tbl[0]} ({len(tbl[1])} records) done.")
+    # One connection for the whole save. Re-opening the file for every table can fail on Windows when another
+    # process (for example a virus scanner) briefly holds the file that was just closed.
+    with duckdb.connect(quack_db) as con:
+        for tbl in tables_to_store:
+            _dataframe_to_persistent_duckdb(
+                df_records=_extract_dataframe(tbl[1]),
+                table_name=tbl[0],
+                duckdb_file_name=quack_db,
+                schema_name=schema,
+                con=con
+                )
+            print(f"    Table {tbl[0]} ({len(tbl[1])} records) done.")
+
+
+def _undo_partial_issue(growing_tables:list,table_sizes:list) -> None:
+    """Removes every record added after `table_sizes` were taken (dictionaries keep insertion order).
+    Used when mapping an issue fails halfway, so that no issue is stored with a truncated timeline."""
+
+    for table,size in zip(growing_tables,table_sizes):
+        for key in list(table)[size:]:
+            del table[key]
+
+    return None
