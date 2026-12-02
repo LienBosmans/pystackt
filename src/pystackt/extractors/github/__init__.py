@@ -2,6 +2,7 @@ import os                                           # Used to check if directory
 import duckdb                                       # Used to create DuckDB database file.                   
 import time, math                                   # Used to provide feedback on how long data extraction is taking.
 import itertools                                    # Used to read the issue listing in batches.
+from concurrent.futures import ThreadPoolExecutor   # Used to fetch timelines ahead (prefetch_workers > 0).
 from datetime import datetime                       # Used to provide feedback on how long data extraction is taking.
 from github.GithubException import GithubException  # Used to skip issues instead of failing in case of unexpected GitHub API status response
 
@@ -15,6 +16,7 @@ from pystackt.extractors.github.get_data import (  # uses the PyGithub Python li
     _get_issue_data,
     _get_events,
     _fetch_timeline,
+    _issue_for_thread,
     _register_accounts,
     _reset_profile_cache
 )
@@ -53,7 +55,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                    max_issues:int,save_after_num_issues:int=5000,
                    quack_db:str="./quack.duckdb",schema:str="main",
                    only_closed:bool=True,extended_attributes:bool=True,deduplicate_commits:bool=True,
-                   link_cross_references:bool=True):
+                   link_cross_references:bool=True,prefetch_workers:int=0):
     """
     Uses Github access token to extract event data related from issues in specified GitHub repository (`repo_owner`/`repo_name`),
     and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed
@@ -67,6 +69,12 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     `external_issue` object (another repository, or not extracted). Set all three to False to reproduce the output
     of PyStack't 0.1.0.
     An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed again.
+
+    `prefetch_workers` (default 0) is the number of threads that fetch timelines ahead of mapping. With 0, requests
+    are sent one at a time, as GitHub recommends. With 2 or 3, small extractions finish sooner; the output is the
+    same, because items are still mapped one by one in listing order. GitHub's secondary rate limits allow at most
+    100 concurrent requests and 900 REST points per minute; the hourly limit (5,000 requests for a personal token)
+    is not raised, so a large extraction gains little once that limit is reached.
     """
 
     # Check if DuckDB database is available first. Don't connect to the database while the script is running!
@@ -130,7 +138,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     perc_done = 0
     seconds_done = 0
     start_time = time.time()
-    for issue,issue_data,timeline in _issues_with_timelines(issues):
+    for issue,issue_data,timeline in _issues_with_timelines(issues,workers=prefetch_workers,github_access_token=GITHUB_ACCESS_TOKEN):
         issue_number = issue_data.get('number')
         table_sizes = [len(table) for table in growing_tables]
 
@@ -333,23 +341,33 @@ def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_a
 LOOKAHEAD = 100
 
 
-def _issues_with_timelines(issues,lookahead:int=LOOKAHEAD):
+def _issues_with_timelines(issues,lookahead:int=LOOKAHEAD,workers:int=0,github_access_token:str=None):
     """Yields `(issue, issue_data, timeline)` in listing order. The timelines of the next `lookahead` items are
-    fetched first (one request at a time, in order), and their accounts are registered for a batch lookup of
-    their profiles (see `_get_user_data`). Mapping, and therefore every id, follows the same order as before."""
+    fetched first (one request at a time, in order, or by `workers` threads with a client each), and their
+    accounts are registered for a batch lookup of their profiles (see `_get_user_data`). Mapping, and therefore
+    every id, follows the same order as before."""
+
+    def get_events_in_thread(issue_data):
+        return _get_events(_issue_for_thread(issue_data,github_access_token))
 
     iterator = iter(issues)
-    while True:
-        batch = list(itertools.islice(iterator,lookahead))
-        if not batch:
-            return
-        fetched = []
-        for issue in batch:
-            issue_data = _get_issue_data(issue)
-            timeline = _fetch_timeline(_get_events,issue)
-            _register_accounts(issue_data,timeline)
-            fetched.append((issue,issue_data,timeline))
-        yield from fetched
+    pool = ThreadPoolExecutor(workers,thread_name_prefix="pystackt-timeline") if workers and workers > 0 else None
+    try:
+        while True:
+            batch = list(itertools.islice(iterator,lookahead))
+            if not batch:
+                return
+            batch_data = [_get_issue_data(issue) for issue in batch]
+            if pool is None:
+                timelines = [_fetch_timeline(_get_events,issue) for issue in batch]
+            else:
+                timelines = list(pool.map(lambda issue_data: _fetch_timeline(get_events_in_thread,issue_data),batch_data))
+            for issue_data,timeline in zip(batch_data,timelines):
+                _register_accounts(issue_data,timeline)
+            yield from zip(batch,batch_data,timelines)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True,cancel_futures=True)
 
 
 def _undo_partial_issue(growing_tables:list,table_sizes:list) -> None:

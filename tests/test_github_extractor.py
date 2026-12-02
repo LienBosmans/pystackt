@@ -272,6 +272,15 @@ class ExtractorTest(unittest.TestCase):
             where t.description = 'commit'""")
         self.assertEqual(commits, [(2,)])
 
+    def test_prefetch_workers_give_the_same_tables(self):
+        by_number = {item.raw_data["number"]: item for item in ISSUES}
+        with patch.object(extractor, "_issue_for_thread", lambda issue_data, token: by_number[issue_data["number"]]):
+            parallel = extract(tempfile.mkdtemp(), prefetch_workers=3)
+        for table in ("objects", "object_attribute_values", "events", "event_attribute_values", "event_to_object",
+                      "object_to_object"):
+            self.assertEqual(rows(self.db, f"select * from main.{table} order by all"),
+                             rows(parallel, f"select * from main.{table} order by all"), table)
+
 
 class OCEL2ExportTest(unittest.TestCase):
     def setUp(self):

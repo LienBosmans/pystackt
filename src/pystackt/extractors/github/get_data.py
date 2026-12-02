@@ -1,4 +1,5 @@
 from functools import lru_cache
+import threading
 
 from github import Github
 from github import Auth
@@ -25,6 +26,29 @@ def _github_client(github_access_token:str) -> Github:
 
     auth = Auth.Token(github_access_token)
     return Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True)
+
+
+_thread_clients = threading.local()
+
+
+def _thread_client(github_access_token:str) -> Github:
+    '''Returns a client for the current worker thread (see `prefetch_workers` in `get_github_log`). PyGithub's
+    requester keeps one connection object per client and stores each request on it before sending it, so two
+    threads must not share a client.'''
+
+    client = getattr(_thread_clients, "client", None)
+    if client is None:
+        auth = Auth.Token(github_access_token)
+        client = Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True)
+        _thread_clients.client = client
+    return client
+
+
+def _issue_for_thread(issue_data:dict,github_access_token:str):
+    '''The issue of `issue_data` as a lazy object of this thread's client (sends no request).'''
+
+    full_name = issue_data['repository_url'].split('/repos/', 1)[1]
+    return _thread_client(github_access_token).get_repo(full_name).get_issue(issue_data['number'])
 
 
 def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str):
