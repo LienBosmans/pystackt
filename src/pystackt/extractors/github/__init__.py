@@ -48,6 +48,7 @@ from pystackt.extractors.github.map_data import (  # maps the data extracted via
 
 from pystackt.extractors.github.output_data import (   # converts custom class objects to dataframes (polars)
     _dataframe_to_persistent_duckdb,
+    _append_dataframe_to_duckdb,
     _extract_dataframe
 )
 
@@ -133,6 +134,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                       object_types,object_attributes,relation_qualifiers,issue_objects,external_issues,pending_references]
     if existing_commits is not None:
         growing_tables.append(existing_commits)
+
+    saved = {} # number of records of every table already stored by an intermediate save (see `_store_result`)
 
     print_counter = 0
     perc_done = 0
@@ -262,7 +265,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                 repo_owner=repo_owner,
                 repo_name=repo_name,
                 quack_db=quack_db,
-                schema=schema
+                schema=schema,
+                saved=saved
             )
 
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Data extraction done! (Final percentage can differ from 100% since it's calculated based on the initial estimate of the number of issues.)")
@@ -294,7 +298,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
         repo_owner=repo_owner,
         repo_name=repo_name,
         quack_db=quack_db,
-        schema=schema
+        schema=schema,
+        saved=saved
     )
         
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    All done!")
@@ -303,7 +308,12 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_attribute_values:dict,
                   event_types:dict,event_attributes:dict,events:dict,event_attribute_values:dict,
                   relation_qualifiers:dict,event_to_object:dict,object_to_object:dict,event_to_object_attribute_value:dict,
-                  repo_owner:str,repo_name:str,quack_db:str="./quack.duckdb",schema:str="main") -> None:
+                  repo_owner:str,repo_name:str,quack_db:str="./quack.duckdb",schema:str="main",saved:dict=None) -> None:
+    """Stores all tables in `schema` of `quack_db`.
+    `saved` (optional) holds, per table, the number of records stored by an earlier call during the same extraction.
+    Between saves the tables only grow: records are added in insertion order and never changed afterwards, and an
+    issue that fails is removed before the next save. A later save therefore appends the new records instead of
+    rewriting every table; the first save (or a call without `saved`) writes all tables as before."""
     ## Store the result
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Saving object-centric event data extracted from {repo_owner}/{repo_name} to DuckDB database file {quack_db}, schema {schema}.")
     tables_to_store = [['object_types',object_types],
@@ -320,20 +330,38 @@ def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_a
                     ['event_to_object_attribute_value',event_to_object_attribute_value],
                     ]
     
-    _clear_schema(quack_db,schema)
+    append = bool(saved) and all(len(tbl[1]) >= saved.get(tbl[0],len(tbl[1])+1) for tbl in tables_to_store)
+
+    if not append:
+        _clear_schema(quack_db,schema)
 
     # One connection for the whole save. Re-opening the file for every table can fail on Windows when another
     # process (for example a virus scanner) briefly holds the file that was just closed.
     with duckdb.connect(quack_db) as con:
+        if append:
+            con.begin() # all tables or none
         for tbl in tables_to_store:
-            _dataframe_to_persistent_duckdb(
-                df_records=_extract_dataframe(tbl[1]),
-                table_name=tbl[0],
-                duckdb_file_name=quack_db,
-                schema_name=schema,
-                con=con
-                )
+            if append:
+                _append_dataframe_to_duckdb(
+                    df_records=_extract_dataframe(tbl[1],start=saved[tbl[0]]),
+                    table_name=tbl[0],
+                    schema_name=schema,
+                    con=con
+                    )
+            else:
+                _dataframe_to_persistent_duckdb(
+                    df_records=_extract_dataframe(tbl[1]),
+                    table_name=tbl[0],
+                    duckdb_file_name=quack_db,
+                    schema_name=schema,
+                    con=con
+                    )
             print(f"    Table {tbl[0]} ({len(tbl[1])} records) done.")
+        if append:
+            con.commit()
+
+    if saved is not None:
+        saved.update({tbl[0]:len(tbl[1]) for tbl in tables_to_store})
 
 
 # Number of items whose timelines are fetched before the first of them is mapped. The accounts that appear in

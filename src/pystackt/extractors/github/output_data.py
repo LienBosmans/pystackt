@@ -1,13 +1,19 @@
 from pystackt.extractors.github.class_definitions import *
+from itertools import islice
 import polars as pl
 import duckdb
 
-def _extract_dataframe(table:dict) -> pl.DataFrame:
-    """Converts a dictionary of objects into a table (as a dataframe)."""
+def _extract_dataframe(table:dict,start:int=0) -> pl.DataFrame:
+    """Converts a dictionary of objects into a table (as a dataframe). With `start`, only the records after the
+    first `start` records (in insertion order) are converted, and polars infers the column types from all of them
+    instead of the first 100: such a batch is appended to an existing table, whose column types are fixed."""
 
     lst_records = []
-    for key,record in table.items():
+    for record in islice(table.values(),start,None):
         lst_records.append(record.get_dict())
+
+    if start:
+        return pl.DataFrame(lst_records,infer_schema_length=None)
 
     df_records = pl.DataFrame(lst_records)
 
@@ -37,6 +43,18 @@ def _dataframe_to_persistent_duckdb(df_records:pl.DataFrame,table_name:str,duckd
     create table  ''' + f"{schema_name}.{table_name}" + ''' as       
         ''' + select_statement + '\n'
     )
+
+    return None
+
+def _append_dataframe_to_duckdb(df_records:pl.DataFrame,table_name:str,schema_name:str,con) -> None:
+    """Appends a dataframe to an existing duckdb table (created by `_dataframe_to_persistent_duckdb`),
+    with the same casts."""
+
+    if df_records.is_empty():
+        return None
+
+    select_statement = _get_sql_statement(table_name,is_empty_table=False)
+    con.sql(f"insert into {schema_name}.{table_name} " + select_statement)
 
     return None
 
