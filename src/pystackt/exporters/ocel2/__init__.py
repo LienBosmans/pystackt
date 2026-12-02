@@ -1,3 +1,5 @@
+import duckdb
+
 from pystackt.utils import (
     _clear_schema
 )
@@ -23,20 +25,22 @@ def export_to_ocel2(quack_db:str="./quack.duckdb",schema_in:str="main",schema_ou
     Afterwards, the tables in `schema_out` will be copied to a (new) SQLite database `sqlite_db`. 
     It is recommended to always create a new SQLite database instead of re-using an existing one."""
 
-    # Below functions include print statements, no need to add more
-    _clear_schema(quack_db,schema_out)
-    _ocel2_event(quack_db,schema_in,schema_out)
-    _ocel2_event_map_type(quack_db,schema_in,schema_out)
-    _ocel2_event_object(quack_db,schema_in,schema_out)
-    _ocel2_object_object(quack_db,schema_in,schema_out)
-    _ocel2_object(quack_db,schema_in,schema_out)
-    _ocel2_object_map_type(quack_db,schema_in,schema_out)
-    _ocel2_type_tables(True,quack_db,schema_in,schema_out)
-    _ocel2_type_tables(False,quack_db,schema_in,schema_out)
+    # One connection for the whole export: a new connection per table re-reads the catalog and writes a checkpoint
+    # when it closes. Below functions include print statements, no need to add more
+    with duckdb.connect(quack_db) as quack:
+        _clear_schema(quack_db,schema_out,con=quack)
+        _ocel2_event(quack_db,schema_in,schema_out,con=quack)
+        _ocel2_event_map_type(quack_db,schema_in,schema_out,con=quack)
+        _ocel2_event_object(quack_db,schema_in,schema_out,con=quack)
+        _ocel2_object_object(quack_db,schema_in,schema_out,con=quack)
+        _ocel2_object(quack_db,schema_in,schema_out,con=quack)
+        _ocel2_object_map_type(quack_db,schema_in,schema_out,con=quack)
+        _ocel2_type_tables(True,quack_db,schema_in,schema_out,con=quack)
+        _ocel2_type_tables(False,quack_db,schema_in,schema_out,con=quack)
 
 
-    print(f"Exporting '{schema_out}' from {quack_db} to {sqlite_db}...")
-    _copy_schema_to_sqlite(quack_db,schema_out,sqlite_db)
+        print(f"Exporting '{schema_out}' from {quack_db} to {sqlite_db}...")
+        _copy_schema_to_sqlite(quack_db,schema_out,sqlite_db,con=quack)
 
     print("All done!")
 

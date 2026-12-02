@@ -1,5 +1,7 @@
 import duckdb
 
+from pystackt.utils import _connection
+
 
 def _ocel2_type_map(column:str) -> str:
     """SQL expression that turns an event or object type name into a name that is safe for a table name
@@ -7,7 +9,7 @@ def _ocel2_type_map(column:str) -> str:
     return f"lower(replace(replace({column},' ','_'),'-','_'))"
 
 
-def _create_ocel2_table(table_name:str,table_columns:list[str],sql_query:str,quack_db:str="./quack.duckdb",schema_out:str="ocel2"):
+def _create_ocel2_table(table_name:str,table_columns:list[str],sql_query:str,quack_db:str="./quack.duckdb",schema_out:str="ocel2",con=None):
     """Creates `table_name` in `schema_out` of the DuckDB database `quack_db` 
     with columns defined in `table_columns` using the `sql_query` to generate the data."""
 
@@ -18,13 +20,13 @@ def _create_ocel2_table(table_name:str,table_columns:list[str],sql_query:str,qua
         f"INSERT INTO {schema_out}.{table_name} {sql_query};"
     )
 
-    with duckdb.connect(quack_db) as quack:
+    with _connection(quack_db,con) as quack:
         quack.sql(sql_str)
 
     return None
 
 
-def _ocel2_event(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+def _ocel2_event(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Creates the OCEL 2.0 `event` table in `schema_out` using the tables in `schema_in` 
     of the DuckDB database `quack_db`."""
 
@@ -40,12 +42,12 @@ def _ocel2_event(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:s
     """
 
     # Write OCEL 2.0 table
-    _create_ocel2_table("event",['ocel_id VARCHAR','ocel_type VARCHAR'],sql_query,quack_db,schema_out)
+    _create_ocel2_table("event",['ocel_id VARCHAR','ocel_type VARCHAR'],sql_query,quack_db,schema_out,con=con)
 
     return None
 
 
-def _ocel2_event_map_type(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+def _ocel2_event_map_type(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Creates the OCEL 2.0 `event_map_type` table in `schema_out` using the tables in `schema_in` 
     of the DuckDB database `quack_db`."""
 
@@ -58,12 +60,12 @@ def _ocel2_event_map_type(quack_db:str="./quack.duckdb",schema_in:str="main",sch
             """ + schema_in + ".event_types"
 
     # Write OCEL 2.0 table
-    _create_ocel2_table("event_map_type",['ocel_type VARCHAR','ocel_type_map VARCHAR'],sql_query,quack_db,schema_out)
+    _create_ocel2_table("event_map_type",['ocel_type VARCHAR','ocel_type_map VARCHAR'],sql_query,quack_db,schema_out,con=con)
 
     return None
 
 
-def _ocel2_event_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+def _ocel2_event_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Creates the OCEL 2.0 `event_object` table in `schema_out` using the tables in `schema_in` 
     of the DuckDB database `quack_db`."""
 
@@ -80,12 +82,12 @@ def _ocel2_event_object(quack_db:str="./quack.duckdb",schema_in:str="main",schem
     """
 
     # Write OCEL 2.0 table
-    _create_ocel2_table("event_object",['ocel_event_id VARCHAR','ocel_object_id VARCHAR','ocel_qualifier VARCHAR'],sql_query,quack_db,schema_out)
+    _create_ocel2_table("event_object",['ocel_event_id VARCHAR','ocel_object_id VARCHAR','ocel_qualifier VARCHAR'],sql_query,quack_db,schema_out,con=con)
 
     return None
 
 
-def _ocel2_object_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+def _ocel2_object_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Creates the OCEL 2.0 `object_object` table in `schema_out` using the tables in `schema_in` 
     of the DuckDB database `quack_db`. Only first object-to-object connections are used because 
     OCEL 2.0 does not support dynamic object-to-object relationships."""
@@ -116,12 +118,12 @@ def _ocel2_object_object(quack_db:str="./quack.duckdb",schema_in:str="main",sche
     """
 
     # Write OCEL 2.0 table
-    _create_ocel2_table("object_object",['ocel_source_id VARCHAR','ocel_target_id VARCHAR','ocel_qualifier VARCHAR'],sql_query,quack_db,schema_out)
+    _create_ocel2_table("object_object",['ocel_source_id VARCHAR','ocel_target_id VARCHAR','ocel_qualifier VARCHAR'],sql_query,quack_db,schema_out,con=con)
 
     return None
 
 
-def _ocel2_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+def _ocel2_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Creates the OCEL 2.0 `object` table in `schema_out` using the tables in `schema_in` 
     of the DuckDB database `quack_db`."""
 
@@ -137,12 +139,12 @@ def _ocel2_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:
     """
 
     # Write OCEL 2.0 table
-    _create_ocel2_table("object",['ocel_id VARCHAR','ocel_type VARCHAR'],sql_query,quack_db,schema_out)
+    _create_ocel2_table("object",['ocel_id VARCHAR','ocel_type VARCHAR'],sql_query,quack_db,schema_out,con=con)
 
     return None
 
 
-def _ocel2_object_map_type(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+def _ocel2_object_map_type(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Creates the OCEL 2.0 `object_map_type` table in `schema_out` using the tables in `schema_in` 
     of the DuckDB database `quack_db`."""
 
@@ -155,19 +157,19 @@ def _ocel2_object_map_type(quack_db:str="./quack.duckdb",schema_in:str="main",sc
             """ + f"{schema_in}.object_types"
 
     # Write OCEL 2.0 table
-    _create_ocel2_table("object_map_type",['ocel_type VARCHAR','ocel_type_map VARCHAR'],sql_query,quack_db,schema_out)
+    _create_ocel2_table("object_map_type",['ocel_type VARCHAR','ocel_type_map VARCHAR'],sql_query,quack_db,schema_out,con=con)
 
     return None
 
 
-def _get_map_types(quack_db:str="./quack.duckdb",schema_out:str="ocel2",is_event:bool=True):
+def _get_map_types(quack_db:str="./quack.duckdb",schema_out:str="ocel2",is_event:bool=True,con=None):
     """Returns a list of all OCEL 2.0 event map types (if `is_event = True`) or object map types (if `is_event = False`)."""
     if is_event:
         sql_str = f"SELECT ocel_type_map FROM {schema_out}.event_map_type"
     else:
         sql_str = f"SELECT ocel_type_map FROM {schema_out}.object_map_type"
 
-    with duckdb.connect(quack_db) as quack:
+    with _connection(quack_db,con) as quack:
         map_types = quack.sql(sql_str).df()
         map_types = map_types['ocel_type_map'].tolist()
 
@@ -234,7 +236,7 @@ def _get_object_type_unpivoted(schema_in:str="main") -> str:
     return sql_str
 
 
-def _get_attributes(ocel_type:str,is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+def _get_attributes(ocel_type:str,is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Returns list of attribute columns."""
 
     if is_event:
@@ -254,24 +256,24 @@ def _get_attributes(ocel_type:str,is_event:bool,quack_db:str="./quack.duckdb",sc
             and attribute_datatype is not null
     """
 
-    with duckdb.connect(quack_db) as quack:
+    with _connection(quack_db,con) as quack:
         unpivoted_data = quack.sql(sql_get_unpivoted_data)
         attribute_columns = quack.sql(sql_str).df().values.tolist()
 
     return attribute_columns
 
 
-def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Creates the OCEL 2.0 `event_<type>` tables (if `is_event = True`) or `object_<type>` tables (if `is_event = False`)
     in `schema_out` using the tables in `schema_in` of the DuckDB database `quack_db`."""
 
-    map_types = _get_map_types(quack_db,schema_out,is_event)
+    map_types = _get_map_types(quack_db,schema_out,is_event,con=con)
 
     for ocel_type in map_types:
         if not is_event:
             # objects need an initial row each, plus change rows; see `_ocel2_object_type_table`
-            attribute_columns = _get_attributes(ocel_type,is_event,quack_db,schema_in,schema_out)
-            _ocel2_object_type_table(ocel_type,attribute_columns,quack_db,schema_in,schema_out)
+            attribute_columns = _get_attributes(ocel_type,is_event,quack_db,schema_in,schema_out,con=con)
+            _ocel2_object_type_table(ocel_type,attribute_columns,quack_db,schema_in,schema_out,con=con)
             continue
 
         table_prefix = "event_"
@@ -279,7 +281,7 @@ def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str
         table_columns = ['ocel_id VARCHAR','ocel_time TIMESTAMP']
 
         table_name = table_prefix + ocel_type
-        attribute_columns = _get_attributes(ocel_type,is_event,quack_db,schema_in,schema_out)
+        attribute_columns = _get_attributes(ocel_type,is_event,quack_db,schema_in,schema_out,con=con)
 
         cast_columns_str = ""
         for column_name,datatype in attribute_columns:
@@ -317,12 +319,12 @@ def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str
         """
 
         # Write OCEL 2.0 table
-        _create_ocel2_table(table_name,table_columns,sql_query,quack_db,schema_out)
+        _create_ocel2_table(table_name,table_columns,sql_query,quack_db,schema_out,con=con)
     
     return None
 
 
-def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2"):
+def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Creates the OCEL 2.0 `object_<type>` table for one object type.
 
     OCEL 2.0 expects one *initial* row per object, with `ocel_changed_field` NULL, that holds the initial
@@ -395,6 +397,6 @@ def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="
     table_columns = ['ocel_id VARCHAR','ocel_time TIMESTAMP','ocel_changed_field VARCHAR']
     table_columns += [column_name + ' ' + datatype.upper() for column_name,datatype in attribute_columns]
 
-    _create_ocel2_table("object_" + ocel_type,table_columns,sql_query,quack_db,schema_out)
+    _create_ocel2_table("object_" + ocel_type,table_columns,sql_query,quack_db,schema_out,con=con)
 
     return None

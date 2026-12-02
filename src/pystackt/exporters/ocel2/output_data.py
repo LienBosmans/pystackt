@@ -1,6 +1,8 @@
 import sqlite3
 import duckdb
 
+from pystackt.utils import _connection
+
 
 def _sqlite_column_definitions(table_name:str,columns:list) -> str:
     """Returns the column definitions of an OCEL 2.0 table in SQLite, with the keys the OCEL 2.0 relational format
@@ -39,7 +41,7 @@ def _sqlite_column_definitions(table_name:str,columns:list) -> str:
     return ", ".join(definitions)
 
 
-def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2",sqlite_db:str="./ocel2.sqlite"):
+def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2",sqlite_db:str="./ocel2.sqlite",con=None):
     """Copies the tables inside `quack_schema` of DuckDB database `quack_db` into a (new) SQLite database `sqlit_db`.
     Tables are created with the primary and foreign keys of the OCEL 2.0 relational format, which tools such as
     PM4Py validate. Note that tables in `sqlite_db` will be overwritten if they already exist, but other tables
@@ -48,7 +50,7 @@ def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2
     get_columns_sql = (f"SELECT table_name, column_name, data_type FROM information_schema.columns "
                        f"WHERE table_schema = '{quack_schema}' ORDER BY table_name, ordinal_position")
 
-    with duckdb.connect(quack_db) as quack:
+    with _connection(quack_db,con) as quack:
         columns = {}
         for table_name,column_name,data_type in quack.sql(get_columns_sql).fetchall():
             columns.setdefault(table_name,[]).append((column_name,data_type))
@@ -61,7 +63,7 @@ def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2
     lite.close()
 
     # 2. Fill them from DuckDB
-    with duckdb.connect(quack_db) as quack:
+    with _connection(quack_db,con) as quack:
         quack.sql(f"ATTACH '{sqlite_db}' as sqlite_db (TYPE sqlite);")
         for table_name,table_columns in columns.items():
             column_list = ", ".join(f'"{name}"' for name,_ in table_columns)
