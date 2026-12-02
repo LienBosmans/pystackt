@@ -30,6 +30,11 @@ The output data in OCEL 2.0 format will be first written to the schema `schema_o
 
 Afterwards all tables in `schema_out` will be copied to a SQLite database file defined by `sqlite_db`. If the file does not exist yet, a new file will be created (**recommended**). Otherwise, existing tables will be overwritten. However, existing tables will not be deleted first, so if the new output uses different object/event types you should always create a new SQLite file!
 
+#### What the SQLite file contains
+- **Keys.** Tables are declared with the keys of the OCEL 2.0 relational format: primary keys on `event`, `object` and the type-map tables, and foreign keys from every other table to them. Event-to-object and object-to-object relations are unique per (source, target, qualifier).
+- **Objects.** Every object has one initial row in its `object_<type>` table (`ocel_changed_field` is NULL) with the first value of each attribute, timed at the earliest timestamp of those values (1970-01-01 when none is known). Later values that differ are change rows, with `ocel_changed_field` set to the attribute name. Tools such as PM4Py build objects from the initial rows.
+- **Type names.** Event and object types keep their names (for example `cross-referenced`). Only the table names (`ocel_type_map`) are lowercased, with spaces and hyphens replaced by underscores.
+
 ### ⚠️ Information loss
 Below is a list of information that is lost when exporting to OCEL 2.0.
 - Since dynamic object-to-object relations are not supported by OCEL 2.0, only the first object-to-object relation qualifiers are used. Changes to object-to-object relations over time are therefore not exported.

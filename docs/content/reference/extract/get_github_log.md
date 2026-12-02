@@ -11,7 +11,10 @@ get_github_log(
     max_issues=None,
     save_after_num_issues=1000,
     quack_db="./stackt.duckdb",
-    schema="main"
+    schema="main",
+    only_closed=True,
+    extended_attributes=True,
+    deduplicate_commits=True
 )
 ```
 
@@ -24,6 +27,9 @@ get_github_log(
 | `save_after_num_issues`| `int`    | Enables intermediate saving after processing this many issues. Prevents data loss from interruptions. Defaults to 5000. |
 | `quack_db`             | `str`    | Path to the DuckDB file where data will be stored using the Stack’t relational schema. A new file is created if it doesn't exist yet. |
 | `schema`               | `str`    | Name of the schema in the DuckDB database file where data will be written. If schema already exists, it will be cleared first. |
+| `only_closed`          | `bool`   | If `True` (default), only issues and pull requests that are closed are extracted. If `False`, open ones are included too. |
+| `extended_attributes`  | `bool`   | If `True` (default), timeline events keep label names, review states, cross-reference sources, commit ids, state reasons and milestone titles as event attributes. |
+| `deduplicate_commits`  | `bool`   | If `True` (default), a commit that appears in several pull requests is one commit object. |
 
 
 ### Generating a GitHub Access Token (`GITHUB_ACCESS_TOKEN`)
@@ -33,7 +39,32 @@ To generate a GitHub access token, go to [GitHub Developer Settings](https://git
 These values are used to identify the GitHub repository from which the activity data will be extracted. You don't need to own or fork the repository. Permission to view the repository is sufficient, which is always the case for public repositories. If you want to extract data from a private repository, you'll need to create a different access token with a scope that includes read-only access to that repo.
 
 ### Maximum number of issues to return (`max_issues`)
-Because of API rate limits, fetching all activity data from a repo can take a long time. This parameter controls the number of issues for which data will be collected. Setting it to a positive integer `n` will return data from the `n` most recent issues with status "closed". Setting it to `None` will return the activity data for all closed issues.
+Because of API rate limits, fetching all activity data from a repo can take a long time. This parameter controls the number of issues for which data will be collected. Setting it to a positive integer `n` will return data from the `n` most recent issues with status "closed" (or in any state, with `only_closed=False`). Setting it to `None` will return the activity data for all of them.
+
+### Open and closed issues (`only_closed`)
+By default only closed issues and pull requests are extracted, so every trace is complete. With `only_closed=False`, open ones are included as well. Their traces are still running at extraction time (right-censored), which matters for duration and outcome analyses.
+
+### Richer event attributes (`extended_attributes`)
+GitHub's timeline events carry more information than the event type. With `extended_attributes=True`, the following values are stored as event attributes when an event has them:
+
+| Attribute      | Event types                   | Value |
+|----------------|-------------------------------|-------|
+| `label`        | `labeled`, `unlabeled`        | Label name |
+| `review_state` | `reviewed`                    | `approved`, `changes_requested`, `commented` or `dismissed` |
+| `source_issue` | `cross-referenced`            | URL of the issue or pull request that mentions this one (in any repository) |
+| `commit_id`    | `closed`, `referenced`, `merged` | SHA of the commit involved, for example the commit that closed an issue |
+| `state_reason` | `closed`, `reopened`          | For example `completed`, `not_planned`, `duplicate`; GitHub leaves it empty for many closures |
+| `milestone`    | `milestoned`, `demilestoned`  | Milestone title |
+
+These attributes are read from timeline events only. The `created` event is built from the issue itself, whose milestone and state reason describe the issue at extraction time, not at creation. Set `extended_attributes=False` (and `deduplicate_commits=False`) to reproduce the output of PyStack't 0.1.0.
+
+### Commit objects (`deduplicate_commits`)
+The same commit can appear in several pull requests, for example when work moves to a new pull request. With `deduplicate_commits=True`, such a commit is one object that is linked to every pull request in which it appears.
+
+### Speed and robustness
+- Issues are read from the issue listing, without one extra request per issue, and lists are requested 100 items per page. One GitHub client is reused for all requests. This needs about a third of the requests of PyStack't 0.1.0, with the same output.
+- Accounts that were deleted or suspended still appear on timelines, but their profile can no longer be fetched. Their objects get the attributes that the timeline provides, and the issue is extracted normally.
+- If an issue cannot be extracted (for example after a GitHub error), it is skipped as a whole: nothing that was already mapped for that issue is kept.
 
 ### Intermediate save functionality (`save_after_num_issues`)
 To mitigate the risk of forced system restarts and GitHub API outages, intermediate save functionality was added. Setting it to a reasonable number such as 500 or 1000 does not impact total extraction times and greatly decreases potential disappointment. The default value is 5000.

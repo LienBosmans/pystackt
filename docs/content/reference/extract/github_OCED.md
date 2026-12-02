@@ -7,7 +7,7 @@
 | **Issue**     | Includes both pull requests and issues.   |
 | **User**      | GitHub user accounts and commit authors.  |
 | **Team**      | Represents GitHub teams.                  |
-| **Commit**    | Represents individual commits.            |
+| **Commit**    | Represents individual commits, one object per commit (sha), also when a commit appears in several pull requests (`deduplicate_commits=True`). |
 
 > **Note:** Commits are often not linked to a GitHub user account. In such cases, the committer's name is used instead of an unique user ID, which may result in multiple user objects for the same person.  
 
@@ -43,7 +43,15 @@
 
 | Event Type        | Attribute                 | Description                           |
 |-------------------|---------------------------|---------------------------------------|
-| Timeline event    | **author_association**    | Only when available in API response.  |
+| Timeline event    | **author_association**    | Only when available in API response. GitHub computes it when the data is requested, not when the event happened. |
+| Labeled, Unlabeled | **label**                | Label name (`extended_attributes=True`). |
+| Reviewed          | **review_state**          | `approved`, `changes_requested`, `commented` or `dismissed` (`extended_attributes=True`). |
+| Cross-referenced  | **source_issue**          | URL of the issue or pull request that mentions this one, in any repository (`extended_attributes=True`). |
+| Closed, Referenced, Merged | **commit_id**    | SHA of the commit involved (`extended_attributes=True`). |
+| Closed, Reopened  | **state_reason**          | For example `completed`, `not_planned`, `duplicate`, when GitHub provides it (`extended_attributes=True`). |
+| Milestoned, Demilestoned | **milestone**      | Milestone title (`extended_attributes=True`). |
+
+> **Note:** The extended attributes are taken from timeline events only, never from the issue itself, because the issue's current milestone and state reason describe it at extraction time.
 
 ## Event-to-Object Relations  
 
