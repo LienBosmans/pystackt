@@ -126,6 +126,72 @@ class GetDataTest(unittest.TestCase):
         self.assertIs(get_data._github_client("token"), get_data._github_client("token"))
 
 
+class BatchProfileTest(unittest.TestCase):
+    """Accounts seen in fetched timelines are looked up together (GraphQL `nodes`); anything GraphQL does not
+    confirm falls back to `GET /user/{id}`."""
+
+    def setUp(self):
+        get_data._reset_profile_cache()
+        self.posts, self.rest = [], []
+        test = self
+
+        class Requester:
+            graphql_url = "https://api.github.com/graphql"
+
+            def requestJsonAndCheck(self, verb, url, input=None):
+                test.posts.append(input["variables"]["ids"])
+                nodes = {"N1": {"__typename": "User", "databaseId": 1, "createdAt": "2020-01-01T00:00:00Z"},
+                         "N2": {"__typename": "User", "databaseId": 2, "createdAt": "2021-01-01T00:00:00Z"},
+                         "N5": {"__typename": "Bot", "databaseId": 5, "createdAt": "2019-01-01T00:00:00Z"}}  # type differs
+                return {}, {"data": {"nodes": [nodes.get(i) for i in input["variables"]["ids"]]},
+                            "errors": [{"type": "NOT_FOUND"}]}
+
+        class Client:
+            requester = Requester()
+
+            def get_user_by_id(self, user_id):
+                test.rest.append(user_id)
+                if user_id == 5:
+                    return SimpleNamespace(raw_data={"id": 5, "login": "app", "type": "User", "created_at": "2018-01-01T00:00:00Z"})
+                raise UnknownObjectException(404, {"message": "Not Found"}, None)
+        self.client = patch.object(get_data, "_github_client", lambda token: Client())
+        self.client.start()
+
+    def tearDown(self):
+        self.client.stop()
+        get_data._reset_profile_cache()
+
+    def test_one_request_for_all_accounts_of_a_batch(self):
+        timeline = [SimpleNamespace(raw_data={"event": "commented", "actor": dict(BOB, node_id="N2")}),
+                    SimpleNamespace(raw_data={"event": "commented", "actor": dict(GONE, node_id="N3")}),
+                    SimpleNamespace(raw_data={"event": "commented", "actor": {"id": 5, "node_id": "N5", "type": "User"}})]
+        get_data._register_accounts({"user": dict(ALICE, node_id="N1")}, timeline)
+        self.assertEqual(get_data._get_user_data(1, "token"), PROFILES[1])
+        self.assertEqual(get_data._get_user_data(2, "token"), PROFILES[2])
+        self.assertEqual(self.posts, [["N1", "N2", "N3", "N5"]])
+        self.assertIsNone(get_data._get_user_data(3, "token"))          # not found by GraphQL: REST says 404
+        self.assertEqual(get_data._get_user_data(5, "token")["created_at"], "2018-01-01T00:00:00Z")  # type mismatch: REST
+        self.assertEqual(self.rest, [3, 5])
+        self.assertEqual(len(self.posts), 1)
+
+    def test_cross_reference_authors_are_registered(self):
+        event = SimpleNamespace(raw_data={"event": "cross-referenced", "actor": dict(BOB, node_id="N2"),
+                                          "source": {"issue": {"user": {"id": 6, "node_id": "N6", "type": "User"}}}})
+        get_data._register_accounts({"user": dict(ALICE, node_id="N1")}, [event])
+        self.assertEqual(sorted(get_data._pending), [1, 2, 6])
+
+    def test_timeline_error_is_raised_after_the_events_received(self):
+        def pages(issue):
+            yield "first"
+            raise GithubException(502, {"message": "bad gateway"}, None)
+        timeline = get_data._fetch_timeline(pages, None)
+        seen = []
+        with self.assertRaises(GithubException):
+            for event in timeline:
+                seen.append(event)
+        self.assertEqual(seen, ["first"])
+
+
 class ExtractorTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.mkdtemp()

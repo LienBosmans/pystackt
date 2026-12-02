@@ -1,6 +1,7 @@
 import os                                           # Used to check if directory of quack_database exists, and create it if not.
 import duckdb                                       # Used to create DuckDB database file.                   
 import time, math                                   # Used to provide feedback on how long data extraction is taking.
+import itertools                                    # Used to read the issue listing in batches.
 from datetime import datetime                       # Used to provide feedback on how long data extraction is taking.
 from github.GithubException import GithubException  # Used to skip issues instead of failing in case of unexpected GitHub API status response
 
@@ -12,7 +13,10 @@ from pystackt.extractors.github.get_data import (  # uses the PyGithub Python li
     _connect_to_github_repo,
     _get_issues,
     _get_issue_data,
-    _get_events
+    _get_events,
+    _fetch_timeline,
+    _register_accounts,
+    _reset_profile_cache
 )
 
 from pystackt.extractors.github.class_definitions import ( # defines custom classes to store data (corresponds to final tables)
@@ -83,6 +87,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 
     # Initiate global id used to generate unique integer id's
     _initiate_global_id()
+    _reset_profile_cache()
 
     # Initiate dictionaries to store data
     object_types = _initiate_object_types()
@@ -125,8 +130,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     perc_done = 0
     seconds_done = 0
     start_time = time.time()
-    for issue in issues:
-        issue_data = _get_issue_data(issue)
+    for issue,issue_data,timeline in _issues_with_timelines(issues):
         issue_number = issue_data.get('number')
         table_sizes = [len(table) for table in growing_tables]
 
@@ -150,9 +154,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
             # link "user" object to "issue" object
             link_user_to_issue = _link_object_to_object(issue_object,user_object,created_event.timestamp,'created',"created by",relation_qualifiers,object_to_object)
 
-            # get list of timeline events
-            timeline = _get_events(issue)
-
+            # timeline events (fetched by _issues_with_timelines; an error while fetching is raised here)
             for timeline_event in timeline:
                 timeline_event_data = timeline_event.raw_data
 
@@ -324,6 +326,30 @@ def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_a
                 con=con
                 )
             print(f"    Table {tbl[0]} ({len(tbl[1])} records) done.")
+
+
+# Number of items whose timelines are fetched before the first of them is mapped. The accounts that appear in
+# these items are then looked up in one request per 100 accounts instead of one request per account.
+LOOKAHEAD = 100
+
+
+def _issues_with_timelines(issues,lookahead:int=LOOKAHEAD):
+    """Yields `(issue, issue_data, timeline)` in listing order. The timelines of the next `lookahead` items are
+    fetched first (one request at a time, in order), and their accounts are registered for a batch lookup of
+    their profiles (see `_get_user_data`). Mapping, and therefore every id, follows the same order as before."""
+
+    iterator = iter(issues)
+    while True:
+        batch = list(itertools.islice(iterator,lookahead))
+        if not batch:
+            return
+        fetched = []
+        for issue in batch:
+            issue_data = _get_issue_data(issue)
+            timeline = _fetch_timeline(_get_events,issue)
+            _register_accounts(issue_data,timeline)
+            fetched.append((issue,issue_data,timeline))
+        yield from fetched
 
 
 def _undo_partial_issue(growing_tables:list,table_sizes:list) -> None:

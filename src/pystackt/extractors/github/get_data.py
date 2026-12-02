@@ -77,9 +77,106 @@ def _get_events(issue):
 
     return events
 
+
+class _Timeline(list):
+    '''Timeline events of one item, fetched before the item is mapped. If fetching stopped with an error,
+    iterating yields the events received before the error and then raises it: at the same point of the mapping
+    as when the pages are fetched while mapping.'''
+    error = None
+
+    def __iter__(self):
+        yield from super().__iter__()
+        if self.error is not None:
+            raise self.error
+
+
+def _fetch_timeline(get_events,issue) -> _Timeline:
+    '''Reads all pages of `get_events(issue)` (see `_get_events`) into a `_Timeline`.'''
+
+    timeline = _Timeline()
+    try:
+        for event in get_events(issue):
+            timeline.append(event)
+    except Exception as e:  # raised again while the item is mapped, where it skips the item as before
+        timeline.error = e
+    return timeline
+
+
+# The accounts that first appear in a batch of items are looked up together, see `_register_accounts`.
+# Keys of the issue payload and of timeline events that hold accounts the mapper turns into `user` objects:
+_ISSUE_ACCOUNT_KEYS = ('user',)
+_EVENT_ACCOUNT_KEYS = ('actor', 'user', 'assignee', 'requested_reviewer')
+
+# Profile fields the mapper reads (`_new_user_attributes`). The account summary embedded in issues and timeline
+# events carries the same `id`, `login`, `html_url` and `type` as `GET /user/{id}`; only `created_at` is missing.
+_PROFILE_FIELDS = ('id', 'login', 'html_url', 'type')
+_CREATED_AT_QUERY = """query($ids: [ID!]!) { nodes(ids: $ids) { __typename
+  ... on User { databaseId createdAt } ... on Bot { databaseId createdAt }
+  ... on Organization { databaseId createdAt } ... on Mannequin { databaseId createdAt } } }"""
+_NODES_PER_QUERY = 100   # GraphQL `nodes(ids:)` accepts at most 100 ids
+
+_profiles = {}        # user id -> profile with the REST field names, found in a batch lookup
+_pending = {}         # user id -> account summary, waiting for the next batch lookup
+_looked_up = set()    # user ids already sent to GraphQL
+
+
+def _reset_profile_cache() -> None:
+    '''Forgets the accounts of a previous extraction in the same Python process.'''
+    _profiles.clear()
+    _pending.clear()
+    _looked_up.clear()
+
+
+def _register_accounts(issue_data:dict,timeline) -> None:
+    '''Remembers the accounts in a fetched item for the next batch lookup (sends no request).'''
+
+    candidates = [issue_data.get(key) for key in _ISSUE_ACCOUNT_KEYS]
+    candidates += [event.raw_data.get(key) for event in timeline for key in _EVENT_ACCOUNT_KEYS]
+    # author of the item that made a cross-reference (becomes a user with `link_cross_references`)
+    candidates += [((event.raw_data.get('source') or {}).get('issue') or {}).get('user') for event in timeline]
+    for account in candidates:
+        if (isinstance(account, dict) and account.get('id') is not None and account.get('node_id')
+                and account['id'] not in _looked_up):
+            _pending.setdefault(account['id'], account)
+
+
+def _lookup_pending_profiles(github_access_token:str) -> None:
+    '''Looks up `created_at` of all registered accounts: one GraphQL request (`nodes`, 1 point of the separate
+    GraphQL rate limit) per 100 accounts instead of one `GET /user/{id}` per account. An account is kept only when
+    GraphQL returns it with the same database id and type as the REST summary. Everything else (deleted or
+    suspended accounts, a failed request, an older PyGithub) is left to the REST lookup in `_get_user_data`.'''
+
+    accounts = list(_pending.values())
+    _pending.clear()
+    for start in range(0, len(accounts), _NODES_PER_QUERY):
+        batch = accounts[start:start + _NODES_PER_QUERY]
+        _looked_up.update(account['id'] for account in batch)
+        try:
+            requester = _github_client(github_access_token).requester
+            _, data = requester.requestJsonAndCheck(
+                "POST", requester.graphql_url,
+                input={"query": _CREATED_AT_QUERY, "variables": {"ids": [account['node_id'] for account in batch]}})
+            nodes = ((data or {}).get('data') or {}).get('nodes') or []
+        except Exception:
+            continue
+        for account, node in zip(batch, nodes):
+            if (isinstance(node, dict) and node.get('databaseId') == account['id']
+                    and node.get('__typename') == account.get('type') and node.get('createdAt')):
+                profile = {field: account.get(field) for field in _PROFILE_FIELDS}
+                profile['created_at'] = node['createdAt']
+                _profiles[account['id']] = profile
+
+
 def _get_user_data(user_id,github_access_token:str):
     '''Returns the profile of a user account, or None if the account no longer exists
-    (deleted or suspended accounts still appear on timelines but return 404 on `/user/{id}`).'''
+    (deleted or suspended accounts still appear on timelines but return 404 on `/user/{id}`).
+    An account registered by `_register_accounts` is first looked up in a batch with the other registered ones.'''
+
+    if user_id in _pending:
+        _lookup_pending_profiles(github_access_token)
+    profile = _profiles.get(user_id)
+    if profile is not None:
+        return profile
 
     g = _github_client(github_access_token)
     try:
