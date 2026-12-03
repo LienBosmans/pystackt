@@ -1,5 +1,6 @@
 from pystackt.extractors.github.class_definitions import *
 from pystackt.extractors.github.get_data import _get_user_data
+from datetime import datetime
 import json
 
 
@@ -23,6 +24,13 @@ EXTENDED_EVENT_ATTRIBUTES = {
     'commit_id':    lambda d: d.get('commit_id'),                                        # closed, referenced, merged: the commit involved
     'state_reason': lambda d: d.get('state_reason'),                                     # closed, reopened: completed, not_planned, duplicate, reopened
     'milestone':    lambda d: _nested(d, 'milestone', 'title'),                          # milestoned, demilestoned
+    'title_from':   lambda d: _nested(d, 'rename', 'from'),                              # renamed: the title before
+    'title_to':     lambda d: _nested(d, 'rename', 'to'),                                # renamed: the title after
+    # pushed (with `push_records`): one update of a pull request's branch, from the repository's activity record
+    'push_type':    lambda d: d.get('activity_type') if d.get('event') == 'pushed' else None,   # push, force_push, branch_creation, pr_merge
+    'branch':       lambda d: d.get('ref') if d.get('event') == 'pushed' else None,
+    'before_sha':   lambda d: d.get('before') if d.get('event') == 'pushed' else None,
+    'after_sha':    lambda d: d.get('after') if d.get('event') == 'pushed' else None,
 }
 
 EVENT_ATTRIBUTE_DATATYPES = {'author_association': 'varchar', **{name: 'varchar' for name in EXTENDED_EVENT_ATTRIBUTES}}
@@ -474,3 +482,128 @@ def _link_cross_reference(event:Event,issue_object:Object,source_object:Object,r
     _link_object_to_object(issue_object,source_object,event.timestamp,'referenced_by',"referenced by",qualifiers,object_to_object)
 
     return None
+
+
+def _apply_title_history(issue_object:Object,renames:list,object_attributes:dict,object_attribute_values:dict) -> None:
+    """Gives an issue its dated title history. The issue payload holds the title at extraction, which would otherwise
+    be stamped as the title at opening. `renames` are `(timestamp, from, to)` of its `renamed` events in timeline order:
+    the title at opening becomes the first rename's `from`, and every rename adds a value at its time. Renames without
+    both titles (a payload that lacks them) leave the issue as it was."""
+
+    renames = [rename for rename in renames if rename[1] is not None and rename[2] is not None]
+    if not renames:
+        return None
+    title_attribute = object_attributes.get('issue:title')
+    for value in reversed(object_attribute_values.values()):   # the issue's own values are among the newest
+        if value.object_id == issue_object.id and value.object_attribute_id == title_attribute.id:
+            value.attribute_value = renames[0][1]
+            break
+    for timestamp,_,title in renames:
+        new_value = ObjectAttributeValue(issue_object,title_attribute,timestamp,title)
+        object_attribute_values[new_value.id] = new_value
+
+    return None
+
+
+# updates of a branch: a creation pushes its first commits; `pr_merge` and `merge_queue_merge` on a pull request's own
+# branch are another pull request merged into it (stacked pull requests)
+PUSH_RECORD_TYPES = ('branch_creation','push','force_push','pr_merge','merge_queue_merge')
+
+
+def _assign_pushes(pull_heads:dict,activity:list,repository:str) -> dict:
+    """Pull request number -> the records of its head branch in the repository's activity record, in time order.
+
+    Covered are pull requests from a branch of `repository` itself (pushes to forks are not in its record) that were
+    opened on or after the first record (GitHub keeps the record only from some date on, so an older pull request would
+    get only part of its history). A pull request gets the updates of its branch from the branch's creation, or from
+    the closing of an earlier pull request from the same branch if that is later, or else from its own opening; up to its
+    last closing (a pull request reopened after its branch was deleted and restored keeps the updates in between; GitHub
+    closes a pull request whose branch is deleted, so a deletion needs no rule of its own). Pull requests open at the
+    same time from the same branch share its updates."""
+
+    if not activity:
+        return {}
+    records = sorted((r for r in activity if r.get('timestamp')),key=lambda r: (_parse_time(r['timestamp']),r.get('id') or 0))
+    coverage_start = _parse_time(records[0]['timestamp'])
+    by_ref = {}
+    for record in records:
+        by_ref.setdefault(record.get('ref'),[]).append((_parse_time(record['timestamp']),record))
+    pulls_by_ref = {}   # every pull request from a branch of the repository: their closings bound later windows
+    for number,head in pull_heads.items():
+        if head.get('head_repo') == repository and head.get('head_ref') and head.get('created_at'):
+            pulls_by_ref.setdefault(f"refs/heads/{head['head_ref']}",[]).append(number)
+
+    pushes = {}
+    for ref,numbers in pulls_by_ref.items():
+        branch = by_ref.get(ref,[])
+        times = {n:(_parse_time(pull_heads[n]['created_at']),
+                    _parse_time(pull_heads[n]['closed_at']) if pull_heads[n].get('closed_at') else None) for n in numbers}
+        for number in numbers:
+            opened,closed = times[number]
+            if opened < coverage_start:
+                continue
+            created = max((t for t,r in branch if r.get('activity_type') == 'branch_creation' and t <= opened),default=None)
+            earlier_close = max((c for n,(o,c) in times.items() if n != number and o < opened and c is not None and c <= opened),default=None)
+            if created is not None and (earlier_close is None or created > earlier_close):
+                after,inclusive = created,True       # the branch was (re)created for this pull request: from its first push
+            elif earlier_close is not None:
+                after,inclusive = earlier_close,False
+            else:
+                after,inclusive = opened,True        # the branch's creation is not in the record
+            pushes[number] = [r for t,r in branch if r.get('activity_type') in PUSH_RECORD_TYPES
+                              and (t >= after if inclusive else t > after) and (closed is None or t <= closed)]
+    return pushes
+
+
+def _parse_time(timestamp:str) -> datetime:
+    return datetime.fromisoformat(timestamp.replace('Z','+00:00'))
+
+
+def _add_event_attribute(event:Event,name:str,value,event_types:dict,event_attributes:dict,event_attribute_values:dict) -> None:
+    if value is not None:
+        attribute = _get_or_create_event_attribute(name,event.event_type_description,event_types,event_attributes)
+        attribute_value = EventAttributeValue(event,attribute,value)
+        event_attribute_values[attribute_value.id] = attribute_value
+
+
+FORCE_PUSH_MATCH_SECONDS = 120
+
+
+def _map_pushes(issue_object:Object,records:list,forced_events:list,pending_commit_links:dict,existing_users:dict,
+                event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict,object_types:dict,objects:dict,
+                object_attributes:dict,object_attribute_values:dict,relation_qualifiers:dict,event_to_object:dict,
+                github_access_token:str) -> dict:
+    """Adds a pull request's branch updates from the repository's activity record. A force-push that the timeline
+    already has as `head_ref_force_pushed` (within FORCE_PUSH_MATCH_SECONDS) only gains the branch heads before and
+    after, so that no update appears twice. Every other record becomes a `pushed` event at GitHub's time of the
+    update, linked to the pull request and the account that pushed. Its link (qualifier `head`) to the commit at the
+    branch's head after the update is added to `pending_commit_links`, made after all items are mapped when that commit
+    is one of the extracted commits. Returns counts."""
+
+    qualifiers = {name:_get_or_create_qualifier(name,relation_qualifiers) for name in ('timeline_event','actor')}
+    unmatched = list(forced_events)
+    counts = {'pushed':0,'force_push_matched':0}
+    for record in records:
+        if record.get('activity_type') == 'force_push' and unmatched:
+            when = _parse_time(record['timestamp'])
+            nearest = min(unmatched,key=lambda e: abs((_parse_time(e.timestamp) - when).total_seconds()))
+            if abs((_parse_time(nearest.timestamp) - when).total_seconds()) <= FORCE_PUSH_MATCH_SECONDS:
+                unmatched.remove(nearest)
+                _add_event_attribute(nearest,'before_sha',record.get('before'),event_types,event_attributes,event_attribute_values)
+                _add_event_attribute(nearest,'after_sha',record.get('after'),event_types,event_attributes,event_attribute_values)
+                counts['force_push_matched'] += 1
+                continue
+        payload = {'event':'pushed','created_at':record.get('timestamp'),'actor':record.get('actor'),'ref':record.get('ref'),
+                   'before':record.get('before'),'after':record.get('after'),'activity_type':record.get('activity_type')}
+        event = _new_timeline_event(issue_object,payload,event_types,events,event_attributes,event_attribute_values,extended_attributes=True)
+        if event is None:
+            continue
+        _link_event_to_object(event,issue_object,'timeline_event','pushed',qualifiers,event_to_object)
+        if record.get('actor'):
+            actor = _get_object_user(record['actor'],existing_users,object_types,objects,object_attributes,object_attribute_values,github_access_token)
+            if actor is not None:
+                _link_event_to_object(event,actor,'actor','actor',qualifiers,event_to_object)
+        if pending_commit_links is not None and record.get('after'):
+            pending_commit_links[event.id] = (event,record['after'],'head',"branch head after the update")
+        counts['pushed'] += 1
+    return counts

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor   # Used to fetch timelines ah
 from datetime import datetime                       # Used to provide feedback on how long data extraction is taking.
 from github.GithubException import GithubException  # Used to skip issues instead of failing in case of unexpected GitHub API status response
 import functools, gc                                # Used to run the cyclic garbage collector less often while mapping.
+from types import SimpleNamespace                   # Used to register the accounts of push records for a batch lookup.
 
 from pystackt.utils import (
     _clear_schema
@@ -19,7 +20,9 @@ from pystackt.extractors.github.get_data import (  # uses the PyGithub Python li
     _fetch_timeline,
     _issue_for_thread,
     _register_accounts,
-    _reset_profile_cache
+    _reset_profile_cache,
+    _get_pull_heads,
+    _get_repository_activity
 )
 
 from pystackt.extractors.github.class_definitions import ( # defines custom classes to store data (corresponds to final tables)
@@ -44,7 +47,11 @@ from pystackt.extractors.github.map_data import (  # maps the data extracted via
     _source_repository,
     _number_from_url,
     _get_object_external_issue,
-    _link_cross_reference
+    _link_cross_reference,
+    _apply_title_history,
+    _assign_pushes,
+    _map_pushes,
+    _get_or_create_qualifier
 )
 
 from pystackt.extractors.github.output_data import (   # converts custom class objects to dataframes (polars)
@@ -80,7 +87,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                    max_issues:int,save_after_num_issues:int=5000,
                    quack_db:str="./quack.duckdb",schema:str="main",
                    only_closed:bool=True,extended_attributes:bool=True,deduplicate_commits:bool=True,
-                   link_cross_references:bool=True,prefetch_workers:int=0):
+                   link_cross_references:bool=True,prefetch_workers:int=0,push_records:bool=False):
     """
     Uses Github access token to extract event data related from issues in specified GitHub repository (`repo_owner`/`repo_name`),
     and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed
@@ -92,8 +99,17 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     object per sha, also when the same commit appears in several issues. `link_cross_references` links every
     `cross-referenced` event to the issue or pull request that made the reference: an extracted `issue`, or else an
     `external_issue` object (another repository, or not extracted). Set all three to False to reproduce the output
-    of PyStack't 0.1.0.
+    of PyStack't 0.1.0. With `extended_attributes`, a `renamed` event also keeps the titles before and after
+    (`title_from`, `title_to`), an issue's title gets its dated history (the title at opening, then every rename), and a
+    `referenced` event is linked (qualifier `commit`) to the commit that made the reference when that commit is extracted.
     An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed again.
+
+    `push_records` (default False) adds the updates of every pull request's branch from the repository's activity
+    record (`GET /repos/{owner}/{repo}/activity`), with GitHub's time: `pushed` events with the branch heads before and
+    after, linked to the pull request, the account and the commit at the head. Git dates of commits do not say when a
+    commit reached GitHub; these records do. GitHub keeps them only from some date on and only for branches of the
+    repository itself (not forks): pull requests outside that coverage get no `pushed` events. It costs one request per
+    100 pull requests and one per 100 activity records.
 
     `prefetch_workers` (default 0) is the number of threads that fetch timelines ahead of mapping. With 0, requests
     are sent one at a time, as GitHub recommends. With 2 or 3, small extractions finish sooner; the output is the
@@ -131,6 +147,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     existing_users = {} # aditional dictionary used to check if a user already exists as an object
     existing_commits = {} if deduplicate_commits else None # sha -> commit object, used to create one object per commit
     issue_objects = {}          # issue number -> issue object, to link cross-references within the repository
+    pending_commit_links = {}   # event id -> (event, sha, qualifier, description), linked to the commit object after the loop
     external_issues = {}        # url -> external_issue object
     pending_references = {}     # event id -> (event, referenced issue object, source payload), resolved after the loop
 
@@ -148,6 +165,18 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     print(f"Start extraction of object-centric event data from {max_issues if max_issues is not None else "all"} issues of repository {repo_owner}/{repo_name} using GitHub REST API via PyGitHub library.")
     print("Status updates will be displayed every 1% progress and every 5 minutes. While you wait, you can read about GitHub API rate limits here: https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api")
 
+    # the branch updates of pull requests, from the repository's activity record
+    pushes = {}
+    if push_records:
+        heads = _get_pull_heads(repo)
+        activity = _get_repository_activity(repo)
+        pushes = _assign_pushes(heads,activity,f"{repo_owner}/{repo_name}")
+        first = min((r['timestamp'] for r in activity if r.get('timestamp')),default=None)
+        print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Push records: {len(activity)} activity records from {first}; "
+              f"{sum(1 for p in pushes.values() if p)} of {len(heads)} pull requests have branch updates.")
+        _register_accounts({},[SimpleNamespace(raw_data={'actor':r.get('actor')}) for records in pushes.values() for r in records])
+    push_counts = {'pushed':0,'force_push_matched':0}
+
     # get list of issues
     issues,num_issues = _get_issues(repo,max_issues,only_closed)
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Starting data extraction for approximately {num_issues} issues ...")
@@ -155,7 +184,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     # dictionaries that grow while an issue is mapped; used to undo a partially mapped issue
     growing_tables = [objects,object_attribute_values,existing_users,event_types,events,event_attributes,
                       event_attribute_values,event_to_object,object_to_object,event_to_object_attribute_value,
-                      object_types,object_attributes,relation_qualifiers,issue_objects,external_issues,pending_references]
+                      object_types,object_attributes,relation_qualifiers,issue_objects,external_issues,pending_references,
+                      pending_commit_links]
     if existing_commits is not None:
         growing_tables.append(existing_commits)
 
@@ -189,6 +219,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
             # link "user" object to "issue" object
             link_user_to_issue = _link_object_to_object(issue_object,user_object,created_event.timestamp,'created',"created by",relation_qualifiers,object_to_object)
 
+            renames,forced_events = [],[]
             # timeline events (fetched by _issues_with_timelines; an error while fetching is raised here)
             for timeline_event in timeline:
                 timeline_event_data = timeline_event.raw_data
@@ -199,6 +230,14 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                 if new_event is not None:
                     # link "issue" object to new event
                     _link_event_to_object(new_event,issue_object,'timeline_event',new_event.event_type_description,relation_qualifiers,event_to_object)
+
+                    if extended_attributes and new_event.event_type_description == 'renamed':
+                        renames.append((new_event.timestamp,_nested(timeline_event_data,'rename','from'),_nested(timeline_event_data,'rename','to')))
+                    if new_event.event_type_description == 'head_ref_force_pushed':
+                        forced_events.append(new_event)
+                    if (extended_attributes and existing_commits is not None and new_event.event_type_description == 'referenced'
+                            and timeline_event_data.get('commit_id')):
+                        pending_commit_links[new_event.id] = (new_event,timeline_event_data['commit_id'],'commit',"commit that made the reference")
 
                     source = _nested(timeline_event_data,'source','issue')
                     if link_cross_references and new_event.event_type_description == "cross-referenced" and source:
@@ -242,6 +281,16 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                                     # remove "assignee" link between "issue" and "user"
                                     _link_object_to_object(issue_object,event_user_object,new_event.timestamp,key,None,relation_qualifiers,object_to_object)
         
+            if renames:
+                _apply_title_history(issue_object,renames,object_attributes,object_attribute_values)
+            if pushes.get(issue_number):
+                counts = _map_pushes(issue_object,pushes[issue_number],forced_events,
+                                     pending_commit_links if existing_commits is not None else None,existing_users,event_types,
+                                     events,event_attributes,event_attribute_values,object_types,objects,object_attributes,
+                                     object_attribute_values,relation_qualifiers,event_to_object,GITHUB_ACCESS_TOKEN)
+                for key,value in counts.items():
+                    push_counts[key] += value
+
         except GithubException as e:
             _undo_partial_issue(growing_tables,table_sizes)
             print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    WARNING: Skipping issue #{issue_number} due to GitHub error: {e}")
@@ -304,6 +353,17 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                                                        object_attribute_values,existing_users,relation_qualifiers,
                                                        object_to_object,GITHUB_ACCESS_TOKEN)
         _link_cross_reference(new_event,issue_object,source_object,relation_qualifiers,event_to_object,object_to_object)
+
+    # `referenced` events: the commit that made the reference; `pushed` events: the commit at the branch head.
+    # Linked only when that commit is one of the extracted commits (of any item, hence after the loop).
+    for new_event,sha,qualifier,description in pending_commit_links.values():
+        commit_object = existing_commits.get(sha)
+        if commit_object is not None:
+            _get_or_create_qualifier(qualifier,relation_qualifiers)
+            _link_event_to_object(new_event,commit_object,qualifier,description,relation_qualifiers,event_to_object)
+    if push_records:
+        print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Push records: {push_counts['pushed']} pushed events; "
+              f"{push_counts['force_push_matched']} force-pushes matched to the timeline's head_ref_force_pushed events.")
 
     ## Store the result (includes print statements)
     _store_result(

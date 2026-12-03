@@ -83,6 +83,45 @@ def _get_issues(repo,max_issues:int=10,only_closed:bool=True):
 
     return issues,issue_count
 
+def _get_pull_heads(repo) -> dict:
+    """Pull request number -> head branch, head repository, opening and closing time, from the pull request listing
+    (one request per 100 pull requests; the listing payload is read, so no request per pull request)."""
+
+    heads = {}
+    for pull in repo.get_pulls(state="all",sort="created",direction="asc"):
+        data = _get_issue_data(pull)
+        head = data.get("head") or {}
+        heads[data["number"]] = {"head_ref":head.get("ref"),"head_repo":(head.get("repo") or {}).get("full_name"),
+                                 "created_at":data.get("created_at"),"closed_at":data.get("closed_at")}
+    return heads
+
+
+ACTIVITY_FIELDS = ("id","timestamp","activity_type","ref","before","after","actor")
+
+
+def _get_repository_activity(repo) -> list:
+    """Every record of the repository's activity (`GET /repos/{owner}/{repo}/activity`): pushes, force-pushes, branch
+    creations and deletions, with the branch head before and after and GitHub's time, oldest first, 100 per request.
+    GitHub keeps these records only from some date on (for camunda/camunda-modeler, from 7 March 2023)."""
+
+    records,url,parameters = [],f"{repo.url}/activity",{"per_page":100,"direction":"asc"}
+    while url:
+        headers,page = repo._requester.requestJsonAndCheck("GET",url,parameters=parameters)
+        records.extend({key:record.get(key) for key in ACTIVITY_FIELDS} for record in (page or []))
+        url,parameters = _next_page(headers),None
+    return records
+
+
+def _next_page(headers) -> str:
+    """The `rel="next"` URL of a Link header, or None."""
+    link = (headers or {}).get("link") or (headers or {}).get("Link") or ""
+    for part in link.split(","):
+        url,_,rel = part.partition(";")
+        if 'rel="next"' in rel:
+            return url.strip()[1:-1]
+    return None
+
+
 def _get_issue_data(issue) -> dict:
     '''Returns the issue data as delivered by the issue listing.
     For an issue that comes from a listing, `issue.raw_data` first sends `GET /issues/{number}` to "complete"

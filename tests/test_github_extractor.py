@@ -83,10 +83,11 @@ def fake_profile(user_id, token):
     return PROFILES.get(user_id)   # None for the deleted account, as _get_user_data returns on a 404
 
 
-def extract(folder, **options):
+def extract(folder, issues=None, **options):
     db = os.path.join(folder, "log.duckdb")
+    issues = ISSUES if issues is None else issues
     with patch.object(extractor, "_connect_to_github_repo", lambda *args: None), \
-         patch.object(extractor, "_get_issues", lambda repo, max_issues, only_closed=True: (ISSUES, len(ISSUES))), \
+         patch.object(extractor, "_get_issues", lambda repo, max_issues, only_closed=True: (issues, len(issues))), \
          patch.object(extractor, "_get_events", lambda item: [SimpleNamespace(raw_data=e) for e in item.timeline]), \
          patch.object(mapper, "_get_user_data", fake_profile):
         pystackt.get_github_log("offline", "owner", "repo", None, quack_db=db, **options)
@@ -364,3 +365,210 @@ class OCEL2ExportTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Pull requests with branch updates, an issue renamed twice and referenced by a commit (newest first).
+PUSH_ISSUES = [
+    issue(12, "2024-05-10T00:00:00Z", [
+        {"event": "closed", "created_at": "2024-05-11T00:00:00Z", "actor": ALICE}], pull_request={"url": "z"}),
+    issue(11, "2024-05-05T00:00:00Z", [
+        {"event": "closed", "created_at": "2024-05-06T00:00:00Z", "actor": BOB}], pull_request={"url": "f"}),
+    issue(10, "2024-05-01T00:00:00Z", [
+        commit("c1", "2024-04-30T23:00:00Z"),   # dated before the pull request was opened
+        {"event": "head_ref_force_pushed", "created_at": "2024-05-02T00:00:30Z", "actor": ALICE},
+        commit("c2", "2024-05-02T00:00:00Z"),
+        {"event": "merged", "created_at": "2024-05-03T00:00:00Z", "actor": ALICE},
+        {"event": "closed", "created_at": "2024-05-03T00:00:00Z", "actor": ALICE}], pull_request={"url": "p"}),
+    issue(9, "2024-04-01T00:00:00Z", [
+        {"event": "renamed", "created_at": "2024-04-02T00:00:00Z", "actor": ALICE, "rename": {"from": "old", "to": "mid"}},
+        {"event": "renamed", "created_at": "2024-04-03T00:00:00Z", "actor": BOB, "rename": {"from": "mid", "to": "issue 9"}},
+        {"event": "referenced", "created_at": "2024-05-01T00:00:05Z", "actor": ALICE, "commit_id": "c1"},
+        {"event": "closed", "created_at": "2024-05-03T00:00:01Z", "actor": ALICE}]),
+]
+HEADS = {10: {"head_ref": "feat", "head_repo": "owner/repo", "created_at": "2024-05-01T00:00:00Z", "closed_at": "2024-05-03T00:00:00Z"},
+         11: {"head_ref": "patch", "head_repo": "someone/repo", "created_at": "2024-05-05T00:00:00Z", "closed_at": "2024-05-06T00:00:00Z"},
+         12: {"head_ref": "feat", "head_repo": "owner/repo", "created_at": "2024-05-10T00:00:00Z", "closed_at": "2024-05-11T00:00:00Z"}}
+ACTIVITY = [   # deliberately not in time order
+    {"id": 6, "timestamp": "2024-05-13T00:00:00Z", "activity_type": "push", "ref": "refs/heads/feat", "before": "c9", "after": "c10", "actor": ALICE},   # after #12 closed
+    {"id": 1, "timestamp": "2024-04-30T23:30:00Z", "activity_type": "branch_creation", "ref": "refs/heads/feat", "before": "0000", "after": "c1", "actor": ALICE},
+    {"id": 2, "timestamp": "2024-05-01T12:00:00Z", "activity_type": "push", "ref": "refs/heads/feat", "before": "c1", "after": "cx", "actor": ALICE},
+    {"id": 3, "timestamp": "2024-05-02T00:00:20Z", "activity_type": "force_push", "ref": "refs/heads/feat", "before": "cx", "after": "c2", "actor": ALICE},
+    {"id": 4, "timestamp": "2024-05-04T00:00:00Z", "activity_type": "push", "ref": "refs/heads/feat", "before": "c2", "after": "c3", "actor": BOB},   # before #12 opened
+    {"id": 9, "timestamp": "2024-05-10T06:00:00Z", "activity_type": "push", "ref": "refs/heads/feat", "before": "c3", "after": "c2", "actor": BOB},   # #12 resets to c2
+    {"id": 5, "timestamp": "2024-05-12T00:00:00Z", "activity_type": "branch_deletion", "ref": "refs/heads/feat", "before": "c3", "after": "0000", "actor": ALICE},
+    {"id": 7, "timestamp": "2024-05-01T13:00:00Z", "activity_type": "push", "ref": "refs/heads/other", "before": "a", "after": "b", "actor": ALICE},
+    {"id": 8, "timestamp": "2024-05-05T01:00:00Z", "activity_type": "push", "ref": "refs/heads/patch", "before": "a", "after": "b", "actor": BOB},   # #11's head is a fork
+]
+
+
+def push_extract(**options):
+    with patch.object(extractor, "_get_pull_heads", lambda repo: HEADS), \
+         patch.object(extractor, "_get_repository_activity", lambda repo: [dict(r) for r in ACTIVITY]):
+        return extract(tempfile.mkdtemp(), issues=PUSH_ISSUES, **options)
+
+
+def event_rows(db, event_type):
+    """(description, timestamp, attributes, links) per event of a type, in time order."""
+    events = rows(db, f"""select e.id, e.description, strftime(e.timestamp, '%Y-%m-%dT%H:%M:%SZ') from main.events e
+        join main.event_types t on t.id = e.event_type_id where t.description = '{event_type}' order by e.timestamp, e.id""")
+    out = []
+    for eid, description, ts in events:
+        attrs = dict(rows(db, f"""select a.description, v.attribute_value from main.event_attribute_values v
+            join main.event_attributes a on a.id = v.event_attribute_id where v.event_id = {eid}"""))
+        links = sorted(rows(db, f"""select q.description, o.description from main.event_to_object l
+            join main.relation_qualifiers q on q.id = l.qualifier_id join main.objects o on o.id = l.object_id where l.event_id = {eid}"""))
+        out.append((description, ts, attrs, links))
+    return out
+
+
+class PushRecordsTest(unittest.TestCase):
+    def setUp(self):
+        self.db = push_extract(push_records=True)
+
+    def test_branch_updates_become_pushed_events_of_their_pull_request(self):
+        pushed = [(d, ts, a.get("push_type"), a.get("before_sha"), a.get("after_sha")) for d, ts, a, _ in event_rows(self.db, "pushed")]
+        self.assertEqual(pushed, [
+            ("pushed (#10)", "2024-04-30T23:30:00Z", "branch_creation", "0000", "c1"),   # before opening: the branch's first push
+            ("pushed (#10)", "2024-05-01T12:00:00Z", "push", "c1", "cx"),
+            ("pushed (#12)", "2024-05-04T00:00:00Z", "push", "c2", "c3"),            # the reused branch, after #10 closed
+            ("pushed (#12)", "2024-05-10T06:00:00Z", "push", "c3", "c2"),
+        ])
+
+    def test_force_push_is_not_counted_twice(self):
+        forced = event_rows(self.db, "head_ref_force_pushed")
+        self.assertEqual(len(forced), 1)
+        self.assertEqual({k: forced[0][2].get(k) for k in ("before_sha", "after_sha")}, {"before_sha": "cx", "after_sha": "c2"})
+        self.assertNotIn("force_push", [a.get("push_type") for _, _, a, _ in event_rows(self.db, "pushed")])
+
+    def test_links_of_pushed_events(self):
+        first = event_rows(self.db, "pushed")[0][3]
+        self.assertIn(("head", "sha:c1"), first)            # the commit at the branch head after the update
+        self.assertIn(("timeline_event", "#10"), first)
+        self.assertIn(("actor", "user:1"), first)
+        second = event_rows(self.db, "pushed")[1][3]
+        self.assertNotIn("head", [q for q, _ in second])     # cx is not an extracted commit
+
+    def test_forks_and_other_branches_get_nothing(self):
+        described = {d for d, _, _, _ in event_rows(self.db, "pushed")}
+        self.assertNotIn("pushed (#11)", described)
+        self.assertEqual(len(event_rows(self.db, "pushed")), 4)
+
+    def test_head_links_reach_commits_of_items_mapped_later(self):
+        last = event_rows(self.db, "pushed")[-1]
+        self.assertEqual(last[0], "pushed (#12)")          # #12 is mapped before #10, whose commit c2 it points to
+        self.assertIn(("head", "sha:c2"), last[3])
+
+    def test_referenced_event_links_its_commit(self):
+        links = event_rows(self.db, "referenced")[0][3]
+        self.assertIn(("commit", "sha:c1"), links)
+
+    def test_title_history(self):
+        values = rows(self.db, """select strftime(v.timestamp, '%Y-%m-%dT%H:%M:%SZ'), v.attribute_value from main.object_attribute_values v
+            join main.object_attributes a on a.id = v.object_attribute_id join main.objects o on o.id = v.object_id
+            where o.description = '#9' and a.description = 'title' order by v.timestamp""")
+        self.assertEqual(values, [("2024-04-01T00:00:00Z", "old"), ("2024-04-02T00:00:00Z", "mid"), ("2024-04-03T00:00:00Z", "issue 9")])
+        renamed = event_rows(self.db, "renamed")
+        self.assertEqual([(a["title_from"], a["title_to"]) for _, _, a, _ in renamed], [("old", "mid"), ("mid", "issue 9")])
+
+    def test_title_history_in_the_ocel_export(self):
+        sqlite = os.path.join(os.path.dirname(self.db), "log.sqlite")
+        pystackt.export_to_ocel2(self.db, "main", "ocel2", sqlite)
+        with sqlite3.connect(sqlite) as lite:
+            # change rows fill only the changed column, so select by the object's id, not by its number
+            got = lite.execute("""select ocel_time, ocel_changed_field, title from object_issue where ocel_id =
+                (select ocel_id from object_issue where number = 9) order by ocel_time""").fetchall()
+        self.assertEqual([(f, t) for _, f, t in got], [(None, "old"), ("title", "mid"), ("title", "issue 9")])
+
+    def test_without_extended_attributes_titles_and_commit_links_stay_as_before(self):
+        db = push_extract(push_records=True, extended_attributes=False)
+        values = rows(db, """select v.attribute_value from main.object_attribute_values v join main.object_attributes a
+            on a.id = v.object_attribute_id join main.objects o on o.id = v.object_id where o.description = '#9' and a.description = 'title'""")
+        self.assertEqual(values, [("issue 9",)])
+        self.assertNotIn("commit", [q for q, _ in event_rows(db, "referenced")[0][3]])
+
+    def test_push_records_are_off_by_default(self):
+        def refuse(repo):
+            raise AssertionError("activity requested although push_records is off")
+        with patch.object(extractor, "_get_pull_heads", refuse), patch.object(extractor, "_get_repository_activity", refuse):
+            db = extract(tempfile.mkdtemp(), issues=PUSH_ISSUES)
+        self.assertEqual(event_rows(db, "pushed"), [])
+
+
+class ActivityPaginationTest(unittest.TestCase):
+    def test_follows_next_links_and_keeps_the_fields_it_needs(self):
+        calls = []
+        pages = {"https://api.github.com/repos/o/r/activity": ({"link": '<https://api.github.com/repositories/1/activity?after=X>; rel="next"'},
+                                                            [{"id": 1, "timestamp": "t1", "activity_type": "push", "ref": "r", "before": "a",
+                                                              "after": "b", "actor": ALICE, "node_id": "drop"}]),
+                 "https://api.github.com/repositories/1/activity?after=X": ({}, [{"id": 2, "timestamp": "t2", "activity_type": "force_push"}])}
+
+        class Requester:
+            def requestJsonAndCheck(self, verb, url, parameters=None):
+                calls.append((url, parameters))
+                return pages[url]
+        repo = SimpleNamespace(url="https://api.github.com/repos/o/r", _requester=Requester())
+        records = get_data._get_repository_activity(repo)
+        self.assertEqual([r["id"] for r in records], [1, 2])
+        self.assertNotIn("node_id", records[0])
+        self.assertEqual(calls[0][1], {"per_page": 100, "direction": "asc"})
+        self.assertIsNone(calls[1][1])
+
+
+def record(i, ts, kind="push", ref="refs/heads/b"):
+    return {"id": i, "timestamp": ts, "activity_type": kind, "ref": ref, "before": f"x{i}", "after": f"y{i}", "actor": ALICE}
+
+
+def head(opened, closed, ref="b", repo="owner/repo"):
+    return {"head_ref": ref, "head_repo": repo, "created_at": opened, "closed_at": closed}
+
+
+class AssignPushesTest(unittest.TestCase):
+    def ids(self, heads, activity):
+        return {n: [r["id"] for r in rs] for n, rs in mapper._assign_pushes(heads, activity, "owner/repo").items()}
+
+    def test_window_rules(self):
+        activity = [record(1, "2024-01-01T00:00:00Z", ref="refs/heads/other"),   # the record starts here
+                    record(2, "2024-01-05T00:00:00Z"),    # before #2 opened; the branch's creation is not in the record
+                    record(3, "2024-01-10T00:00:00Z"),    # #2 and #3 both open
+                    record(4, "2024-01-12T00:00:00Z"),    # #2 closed, #3 open
+                    record(5, "2024-01-20T00:00:00Z"),    # both closed, before #4 opened
+                    record(6, "2024-01-25T00:00:00Z")]    # #4 open
+        heads = {1: head("2023-12-31T00:00:00Z", "2024-01-11T00:00:00Z"),   # opened before the record: nothing
+                 2: head("2024-01-08T00:00:00Z", "2024-01-11T00:00:00Z"),
+                 3: head("2024-01-09T00:00:00Z", "2024-01-15T00:00:00Z"),
+                 4: head("2024-01-22T00:00:00Z", "2024-01-30T00:00:00Z"),
+                 5: head("2024-01-08T00:00:00Z", "2024-01-30T00:00:00Z", repo="fork/repo")}
+        self.assertEqual(self.ids(heads, activity), {2: [3], 3: [3, 4], 4: [5, 6]})
+
+    def test_a_recreated_branch_starts_anew(self):
+        activity = [record(1, "2024-01-01T00:00:00Z"), record(2, "2024-01-03T00:00:00Z", "branch_deletion"),
+                    record(3, "2024-01-04T00:00:00Z"),                       # nobody's: the branch is gone
+                    record(4, "2024-01-06T00:00:00Z", "branch_creation"), record(5, "2024-01-07T00:00:00Z", "force_push"),
+                    record(6, "2024-01-09T00:00:00Z"), record(7, "2024-01-10T00:00:00Z", "branch_deletion"),
+                    record(8, "2024-01-11T00:00:00Z")]                       # after the deletion
+        heads = {1: head("2024-01-02T00:00:00Z", "2024-01-03T00:00:00Z"),
+                 2: head("2024-01-08T00:00:00Z", "2024-01-10T00:00:00Z")}
+        self.assertEqual(self.ids(heads, activity), {1: [], 2: [4, 5, 6]})
+
+    def test_a_reopened_pull_request_keeps_the_updates_after_its_branch_was_restored(self):
+        # closed with its branch deleted, branch created again, reopened, updated, closed for good
+        activity = [record(1, "2024-01-01T00:00:00Z", "branch_creation"), record(2, "2024-01-02T00:00:00Z", "force_push"),
+                    record(3, "2024-01-03T00:00:00Z", "branch_deletion"), record(4, "2024-01-04T00:00:00Z", "branch_creation"),
+                    record(5, "2024-01-05T00:00:00Z", "force_push"), record(6, "2024-01-07T00:00:00Z")]   # after the last closing
+        heads = {1: head("2024-01-01T00:00:01Z", "2024-01-06T00:00:00Z")}
+        self.assertEqual(self.ids(heads, activity), {1: [1, 2, 4, 5]})
+
+    def test_an_uncovered_pull_request_still_bounds_the_next_one(self):
+        activity = [record(1, "2024-01-01T00:00:00Z", ref="refs/heads/other"), record(2, "2024-01-03T00:00:00Z"),   # #1's
+                    record(3, "2024-01-04T12:00:00Z"),    # after #1 closed, before #2 opened: prepares #2
+                    record(4, "2024-01-06T00:00:00Z")]
+        heads = {1: head("2023-12-01T00:00:00Z", "2024-01-04T00:00:00Z"), 2: head("2024-01-05T00:00:00Z", "2024-01-09T00:00:00Z")}
+        self.assertEqual(self.ids(heads, activity), {2: [3, 4]})
+
+    def test_a_pull_request_merged_into_the_branch_updates_it(self):
+        activity = [record(1, "2024-01-01T00:00:00Z", "branch_creation"), record(2, "2024-01-02T00:00:00Z", "pr_merge"),
+                    record(3, "2024-01-02T00:00:00Z", "pr_merge", ref="refs/heads/develop")]
+        self.assertEqual(self.ids({1: head("2024-01-01T00:00:01Z", "2024-01-03T00:00:00Z")}, activity), {1: [1, 2]})
+
+    def test_no_activity(self):
+        self.assertEqual(mapper._assign_pushes({1: head("2024-01-01T00:00:00Z", None)}, [], "owner/repo"), {})
