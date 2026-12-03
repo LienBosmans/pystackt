@@ -82,9 +82,9 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     `push_records` (default False) adds the updates of every pull request's branch from the repository's activity
     record (`GET /repos/{owner}/{repo}/activity`), with GitHub's time: `pushed` events with the branch heads before and
     after, linked to the pull request, the account and the commit at the head. Git dates of commits do not say when a
-    commit reached GitHub; these records do. GitHub keeps them only from some date on and only for branches of the
+    commit reached GitHub, and these records do. GitHub keeps them only from some date on and only for branches of the
     repository itself (not forks): pull requests outside that coverage get no `pushed` events. Updates made while the
-    pull request was closed are left out. It costs one request per 100 pull requests and one per 100 activity records.
+    pull request was closed are left out. It costs one request per 100 pull requests and one per 100 records of the list.
 
     Returns a summary: the issues skipped because of an error (number -> message) and the push record counts.
     """
@@ -136,7 +136,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     print(f"Start extraction of object-centric event data from {max_issues if max_issues is not None else "all"} issues of repository {repo_owner}/{repo_name} using GitHub REST API via PyGitHub library.")
     print("Status updates will be displayed every 1% progress and every 5 minutes. While you wait, you can read about GitHub API rate limits here: https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api")
 
-    # the branch updates of pull requests, from the repository's activity record
+    # the branch updates of pull requests, from the repository activity list
     pushes = {}
     summary = {'skipped':{}}
     if push_records:
@@ -154,7 +154,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     issues,num_issues = _get_issues(repo,max_issues,only_closed)
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Starting data extraction for approximately {num_issues} issues ...")
 
-    # dictionaries that grow while an issue is mapped; used to undo a partially mapped issue
+    # dictionaries that grow while an issue is mapped, used to undo a partially mapped issue
     growing_tables = [objects,object_attribute_values,existing_users,event_types,events,event_attributes,
                       event_attribute_values,event_to_object,object_to_object,event_to_object_attribute_value,
                       object_types,object_attributes,relation_qualifiers,issue_objects,external_issues,pending_references,
@@ -192,7 +192,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
             # the state each dismissed review was submitted with (its `reviewed` event shows `dismissed` instead)
             submitted_states = {_nested(event.raw_data,'dismissed_review','review_id'):_nested(event.raw_data,'dismissed_review','state')
                                 for event in timeline if _nested(event.raw_data,'dismissed_review','state')}
-            # timeline events (fetched by _issues_with_timelines; an error while fetching is raised here)
+            # timeline events, fetched by _issues_with_timelines (an error while fetching is raised here)
             for timeline_event in timeline:
                 timeline_event_data = timeline_event.raw_data
                 if timeline_event_data.get('event') == 'reviewed' and timeline_event_data.get('id') in submitted_states:
@@ -330,7 +330,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                                                        object_to_object,GITHUB_ACCESS_TOKEN)
         _link_cross_reference(new_event,issue_object,source_object,relation_qualifiers,event_to_object,object_to_object)
 
-    # `referenced` events: the commit that made the reference; `pushed` events: the commit at the branch head.
+    # `referenced` events get the commit that made the reference, and `pushed` events the commit at the branch head.
     # Linked only when that commit is one of the extracted commits (of any item, hence after the loop).
     for new_event,sha,qualifier,description in pending_commit_links.values():
         commit_object = existing_commits.get(sha)
@@ -338,7 +338,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
             _get_or_create_qualifier(qualifier,relation_qualifiers)
             _link_event_to_object(new_event,commit_object,qualifier,description,relation_qualifiers,event_to_object)
     if push_records:
-        print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Push records: {summary['push_records']['pushed']} pushed events; "
+        print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Push records: {summary['push_records']['pushed']} pushed events, "
               f"{summary['push_records']['force_push_matched']} force-pushes matched to the timeline's head_ref_force_pushed events.")
 
     ## Store the result (includes print statements)

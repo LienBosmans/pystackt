@@ -10,7 +10,7 @@ from github.GithubException import GithubException, UnknownObjectException
 PER_PAGE = 100
 
 # PyGithub (since 2.1) sleeps until 0.25 s have passed since the end of the previous request, before every request.
-# The extractor only reads (GET) and sends one request at a time, which is what GitHub's guidance asks for;
+# The extractor only reads (GET) and sends one request at a time, which is what GitHub's guidance asks for, and
 # GitHub asks for a pause only between POST, PATCH, PUT and DELETE requests. The pause therefore only adds
 # about 0.25 s to every request. Rate-limit responses are still handled by PyGithub's GithubRetry.
 SECONDS_BETWEEN_REQUESTS = None
@@ -93,7 +93,7 @@ def _with_unlisted(repo,listing,everything:bool,only_closed:bool):
 
 def _get_pull_heads(repo) -> dict:
     """Pull request number -> head branch, head repository, opening and closing time, from the pull request listing
-    (one request per 100 pull requests; the listing payload is read, so no request per pull request)."""
+    (one request per 100 pull requests, since the listing payload is read instead of one request per pull request)."""
 
     heads = {}
     for pull in repo.get_pulls(state="all",sort="created",direction="asc"):
@@ -179,7 +179,7 @@ _ISSUE_ACCOUNT_KEYS = ('user',)
 _EVENT_ACCOUNT_KEYS = ('actor', 'user', 'assignee', 'requested_reviewer')
 
 # Profile fields the mapper reads (`_new_user_attributes`). The account summary embedded in issues and timeline
-# events carries the same `id`, `login`, `html_url` and `type` as `GET /user/{id}`; only `created_at` is missing.
+# events carries the same `id`, `login`, `html_url` and `type` as `GET /user/{id}`. Only `created_at` is missing.
 _PROFILE_FIELDS = ('id', 'login', 'html_url', 'type')
 _CREATED_AT_QUERY = """query($ids: [ID!]!) { nodes(ids: $ids) { __typename
   ... on User { databaseId createdAt } ... on Bot { databaseId createdAt }

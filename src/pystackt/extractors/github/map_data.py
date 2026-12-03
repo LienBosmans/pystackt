@@ -25,7 +25,7 @@ EXTENDED_EVENT_ATTRIBUTES = {
     'milestone':    lambda d: _nested(d, 'milestone', 'title'),                          # milestoned, demilestoned
     'title_from':   lambda d: _nested(d, 'rename', 'from'),                              # renamed: the title before
     'title_to':     lambda d: _nested(d, 'rename', 'to'),                                # renamed: the title after
-    # pushed (with `push_records`): one update of a pull request's branch, from the repository's activity record
+    # pushed (with `push_records`): one update of a pull request's branch, from the repository activity list
     'push_type':    lambda d: d.get('activity_type') if d.get('event') == 'pushed' else None,   # push, force_push, branch_creation, pr_merge
     'branch':       lambda d: d.get('ref') if d.get('event') == 'pushed' else None,
     'before_sha':   lambda d: d.get('before') if d.get('event') == 'pushed' else None,
@@ -189,7 +189,7 @@ def _get_object_committer(user_data:dict,users:dict,object_types:dict,objects:di
 def _new_object_commit(commit_event_data:dict,object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict,existing_commits:dict) -> Object:
     '''Returns a new object of type `commit` and adds it to the objects dictionary.
     Next, calls function `new_commit_attributes` to create and store its attributes.
-    A commit that was already seen (`existing_commits`: sha -> object; for example in another pull request) is
+    A commit that was already seen (`existing_commits`: sha -> object), for example in another pull request, is
     returned instead of creating a second object for the same sha.'''
 
     sha = commit_event_data.get('sha')
@@ -432,7 +432,7 @@ def _get_or_create_qualifier(name:str,relation_qualifiers:dict):
 def _get_object_external_issue(source:dict,external_issues:dict,object_types:dict,objects:dict,object_attributes:dict,
                                object_attribute_values:dict,users:dict,relation_qualifiers:dict,object_to_object:dict,github_access_token:str) -> Object:
     """Returns the `external_issue` object for a referencing issue or pull request outside the extraction (one per URL).
-    Its attributes come from the reference payload; `state` and `closed_at` are as seen at extraction time."""
+    Its attributes come from the reference payload, and `state` and `closed_at` are as seen at extraction time."""
 
     url = source.get('html_url')
     existing = external_issues.get(url)
@@ -503,13 +503,13 @@ def _apply_title_history(issue_object:Object,renames:list,object_attributes:dict
     return None
 
 
-# updates of a branch: a creation pushes its first commits; `pr_merge` and `merge_queue_merge` on a pull request's own
+# updates of a branch: a creation pushes its first commits, and `pr_merge` and `merge_queue_merge` on a pull request's own
 # branch are another pull request merged into it (stacked pull requests)
 PUSH_RECORD_TYPES = ('branch_creation','push','force_push','pr_merge','merge_queue_merge')
 
 
 def _assign_pushes(pull_heads:dict,activity:list,repository:str) -> dict:
-    """Pull request number -> the records of its head branch in the repository's activity record, in time order.
+    """Pull request number -> the records of its head branch in the repository activity list, in time order.
 
     Covered are pull requests from a branch of `repository` itself (pushes to forks are not in its record) that were
     opened on or after the first record (GitHub keeps the record only from some date on, so an older pull request would
@@ -587,7 +587,7 @@ def _map_pushes(issue_object:Object,records:list,forced_events:list,pending_comm
                 event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict,object_types:dict,objects:dict,
                 object_attributes:dict,object_attribute_values:dict,relation_qualifiers:dict,event_to_object:dict,
                 github_access_token:str) -> dict:
-    """Adds a pull request's branch updates from the repository's activity record. A force-push that the timeline
+    """Adds a pull request's branch updates from the repository activity list. A force-push that the timeline
     already has as `head_ref_force_pushed` (within FORCE_PUSH_MATCH_SECONDS) only gains the branch heads before and
     after, so that no update appears twice. Every other record becomes a `pushed` event at GitHub's time of the
     update, linked to the pull request and the account that pushed. Its link (qualifier `head`) to the commit at the

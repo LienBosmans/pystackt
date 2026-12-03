@@ -278,7 +278,7 @@ def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str
 
     for ocel_type in map_types:
         if not is_event:
-            # objects need an initial row each, plus change rows; see `_ocel2_object_type_table`
+            # objects need an initial row each, plus change rows (see `_ocel2_object_type_table`)
             attribute_columns = attributes_of(ocel_type)
             _ocel2_object_type_table(ocel_type,attribute_columns,quack_db,schema_in,schema_out,con=con)
             continue
