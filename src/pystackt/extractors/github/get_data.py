@@ -1,9 +1,8 @@
 from functools import lru_cache
-import threading
 
 from github import Github
 from github import Auth
-from github.GithubException import UnknownObjectException
+from github.GithubException import GithubException, UnknownObjectException
 
 # GitHub's maximum page size for list endpoints. PyGithub defaults to 30, which triples the number of
 # requests for the issue listing and for every timeline longer than 30 events. Pages are still returned
@@ -28,29 +27,6 @@ def _github_client(github_access_token:str) -> Github:
     return Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True)
 
 
-_thread_clients = threading.local()
-
-
-def _thread_client(github_access_token:str) -> Github:
-    '''Returns a client for the current worker thread (see `prefetch_workers` in `get_github_log`). PyGithub's
-    requester keeps one connection object per client and stores each request on it before sending it, so two
-    threads must not share a client.'''
-
-    client = getattr(_thread_clients, "client", None)
-    if client is None:
-        auth = Auth.Token(github_access_token)
-        client = Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True)
-        _thread_clients.client = client
-    return client
-
-
-def _issue_for_thread(issue_data:dict,github_access_token:str):
-    '''The issue of `issue_data` as a lazy object of this thread's client (sends no request).'''
-
-    full_name = issue_data['repository_url'].split('/repos/', 1)[1]
-    return _thread_client(github_access_token).get_repo(full_name).get_issue(issue_data['number'])
-
-
 def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str):
     '''Creates a connection to a Github repository defined by repo_owner/repo_name,
     using the github_access_token. The repository is not fetched: a wrong name or a missing permission
@@ -64,7 +40,8 @@ def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str
 def _get_issues(repo,max_issues:int=10,only_closed:bool=True):
     '''Get the last (order by creation date) `num_issues` issues from
     the given Github repository. By default the last 10 closed issues are returned.
-    If num_isses is None, then all issues are returned.'''
+    If num_isses is None, then all issues are returned. Issues that the listing skips are added at the end
+    (see `_with_unlisted`).'''
 
     if only_closed:
         state = 'closed'
@@ -81,7 +58,38 @@ def _get_issues(repo,max_issues:int=10,only_closed:bool=True):
     else:
         issue_count = estimated_num_issues
 
-    return issues,issue_count
+    return _with_unlisted(repo,issues,max_issues is None,only_closed),issue_count
+
+
+def _with_unlisted(repo,listing,everything:bool,only_closed:bool):
+    '''Yields the listed issues, then those the listing skipped: GitHub's listing leaves out a few issues that
+    `GET /issues/{number}` returns. Every number below the newest listed one (or, for a partial listing, between the
+    oldest and the newest) that the listing did not return is requested once. Numbers without an issue of this
+    repository are passed over: deleted issues (404, 410), discussions (404) and issues transferred to another
+    repository (GitHub answers with a redirect to a relative location, which PyGithub refuses with a RuntimeError).'''
+
+    seen = set()
+    for issue in listing:
+        seen.add(issue.number)
+        yield issue
+    if not seen:
+        return
+    for number in range(max(seen) - 1, 0 if everything else min(seen), -1):
+        if number in seen:
+            continue
+        issue = repo.get_issue(number)
+        try:
+            data = issue.raw_data
+        except GithubException as e:
+            if e.status in (404, 410):
+                continue
+            raise
+        except RuntimeError as e:
+            if 'redirected' in str(e):
+                continue
+            raise
+        if (data.get('repository_url') or '').lower() == repo.url.lower() and (data.get('state') == 'closed' or not only_closed):
+            yield issue
 
 def _get_pull_heads(repo) -> dict:
     """Pull request number -> head branch, head repository, opening and closing time, from the pull request listing
@@ -195,7 +203,7 @@ def _register_accounts(issue_data:dict,timeline) -> None:
 
     candidates = [issue_data.get(key) for key in _ISSUE_ACCOUNT_KEYS]
     candidates += [event.raw_data.get(key) for event in timeline for key in _EVENT_ACCOUNT_KEYS]
-    # author of the item that made a cross-reference (becomes a user with `link_cross_references`)
+    # author of the item that made a cross-reference (becomes a user object)
     candidates += [((event.raw_data.get('source') or {}).get('issue') or {}).get('user') for event in timeline]
     for account in candidates:
         if (isinstance(account, dict) and account.get('id') is not None and account.get('node_id')

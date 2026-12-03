@@ -90,8 +90,8 @@ def extract(folder, issues=None, **options):
          patch.object(extractor, "_get_issues", lambda repo, max_issues, only_closed=True: (issues, len(issues))), \
          patch.object(extractor, "_get_events", lambda item: [SimpleNamespace(raw_data=e) for e in item.timeline]), \
          patch.object(mapper, "_get_user_data", fake_profile):
-        pystackt.get_github_log("offline", "owner", "repo", None, quack_db=db, **options)
-    return db
+        summary = pystackt.get_github_log("offline", "owner", "repo", None, quack_db=db, **options)
+    return db, summary
 
 
 def rows(db, sql):
@@ -235,7 +235,7 @@ class BatchProfileTest(unittest.TestCase):
 class ExtractorTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.mkdtemp()
-        self.db = extract(self.folder)
+        self.db, self.summary = extract(self.folder)
 
     def attributes(self):
         return dict(((e, a), v) for e, a, v in rows(self.db, """
@@ -247,7 +247,6 @@ class ExtractorTest(unittest.TestCase):
         values = self.attributes()
         self.assertEqual(values[("labeled labeled (#2)", "label")], "enhancement")
         self.assertEqual(values[("reviewed reviewed (#2)", "review_state")], "approved")
-        self.assertEqual(values[("cross-referenced cross-referenced (#2)", "source_issue")], "https://github.com/other/repo/pull/9")
         self.assertEqual(values[("milestoned milestoned (#2)", "milestone")], "v1")
         self.assertEqual(values[("merged merged (#2)", "commit_id")], "fff")
         self.assertEqual(values[("closed closed (#3)", "state_reason")], "not_planned")
@@ -272,6 +271,7 @@ class ExtractorTest(unittest.TestCase):
         self.assertEqual(rows(self.db, "select count(*) from main.events where description like '%(#4)%'"), [(0,)])
         users = {d for d, in rows(self.db, "select description from main.objects where description like 'user:%'")}
         self.assertNotIn("user:4", users)
+        self.assertEqual(list(self.summary["skipped"]), [4])
 
     def test_deleted_account_keeps_the_issue(self):
         self.assertEqual(rows(self.db, "select count(*) from main.events where description like '%(#3)%'"), [(4,)])
@@ -300,32 +300,33 @@ class ExtractorTest(unittest.TestCase):
             on q.id = r.qualifier_id where q.description = 'referenced_by'""")
         self.assertEqual(referenced, [(4,)])
 
-    def test_compatibility_switches(self):
-        db = extract(tempfile.mkdtemp(), extended_attributes=False, deduplicate_commits=False, link_cross_references=False)
-        types = {t for t, in rows(db, "select description from main.object_types")}
-        self.assertEqual(types, {"issue", "user", "team", "commit"})
-        qualifiers = {q for q, in rows(db, "select description from main.relation_qualifiers")}
-        self.assertNotIn("source", qualifiers)
-        names = {a for a, in rows(db, "select distinct description from main.event_attributes")}
-        self.assertEqual(names, {"author_association"})
-        commits = rows(db, """select count(*) from main.objects o join main.object_types t on t.id = o.object_type_id
-            where t.description = 'commit'""")
-        self.assertEqual(commits, [(2,)])
+    def test_dismissed_review_keeps_its_submitted_state(self):
+        db, _ = extract(tempfile.mkdtemp(), issues=[issue(5, "2024-06-01T00:00:00Z", [
+            {"event": "reviewed", "id": 77, "submitted_at": "2024-06-01T01:00:00Z", "user": BOB, "state": "dismissed"},
+            {"event": "reviewed", "id": 78, "submitted_at": "2024-06-01T02:00:00Z", "user": BOB, "state": "approved"},
+            {"event": "review_dismissed", "created_at": "2024-06-02T00:00:00Z", "actor": ALICE,
+             "dismissed_review": {"review_id": 77, "state": "changes_requested", "dismissal_message": "outdated"}},
+            {"event": "closed", "created_at": "2024-06-03T00:00:00Z", "actor": ALICE}], pull_request={"url": "d"})])
+        states = rows(db, """select v.attribute_value from main.event_attribute_values v join main.event_attributes a
+            on a.id = v.event_attribute_id join main.events e on e.id = v.event_id where a.description = 'review_state'
+            order by e.timestamp""")
+        self.assertEqual(states, [("changes_requested",), ("approved",)])
 
-    def test_prefetch_workers_give_the_same_tables(self):
-        by_number = {item.raw_data["number"]: item for item in ISSUES}
-        with patch.object(extractor, "_issue_for_thread", lambda issue_data, token: by_number[issue_data["number"]]):
-            parallel = extract(tempfile.mkdtemp(), prefetch_workers=3)
-        for table in ("objects", "object_attribute_values", "events", "event_attribute_values", "event_to_object",
-                      "object_to_object"):
-            self.assertEqual(rows(self.db, f"select * from main.{table} order by all"),
-                             rows(parallel, f"select * from main.{table} order by all"), table)
+    def test_a_team_and_a_user_with_the_same_id_stay_apart(self):
+        team = {"id": 1, "name": "Reviewers", "slug": "reviewers", "html_url": "https://github.com/orgs/o/teams/reviewers", "privacy": "closed"}
+        db, _ = extract(tempfile.mkdtemp(), issues=[issue(6, "2024-07-01T00:00:00Z", [
+            {"event": "review_requested", "created_at": "2024-07-01T01:00:00Z", "actor": BOB, "requested_team": team},
+            {"event": "review_requested", "created_at": "2024-07-01T02:00:00Z", "actor": BOB, "requested_reviewer": ALICE}],
+            pull_request={"url": "t"})])
+        linked = rows(db, """select q.description, o.description from main.event_to_object l join main.objects o on o.id = l.object_id
+            join main.relation_qualifiers q on q.id = l.qualifier_id where q.description like 'requested_%' order by 1""")
+        self.assertEqual(linked, [("requested_reviewer", "user:1"), ("requested_team", "team:1")])
 
 
 class OCEL2ExportTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.mkdtemp()
-        self.db = extract(folder)
+        self.db, _ = extract(folder)
         self.sqlite = os.path.join(folder, "log.sqlite")
         pystackt.export_to_ocel2(self.db, "main", "ocel2", self.sqlite)
         self.lite = sqlite3.connect(self.sqlite)
@@ -362,9 +363,6 @@ class OCEL2ExportTest(unittest.TestCase):
         self.assertEqual(types["cross-referenced"], "cross_referenced")
         self.assertTrue(self.lite.execute("select count(*) from event where ocel_type = 'cross-referenced'").fetchone()[0])
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 # Pull requests with branch updates, an issue renamed twice and referenced by a commit (newest first).
@@ -404,7 +402,7 @@ ACTIVITY = [   # deliberately not in time order
 def push_extract(**options):
     with patch.object(extractor, "_get_pull_heads", lambda repo: HEADS), \
          patch.object(extractor, "_get_repository_activity", lambda repo: [dict(r) for r in ACTIVITY]):
-        return extract(tempfile.mkdtemp(), issues=PUSH_ISSUES, **options)
+        return extract(tempfile.mkdtemp(), issues=PUSH_ISSUES, **options)[0]
 
 
 def event_rows(db, event_type):
@@ -479,18 +477,11 @@ class PushRecordsTest(unittest.TestCase):
                 (select ocel_id from object_issue where number = 9) order by ocel_time""").fetchall()
         self.assertEqual([(f, t) for _, f, t in got], [(None, "old"), ("title", "mid"), ("title", "issue 9")])
 
-    def test_without_extended_attributes_titles_and_commit_links_stay_as_before(self):
-        db = push_extract(push_records=True, extended_attributes=False)
-        values = rows(db, """select v.attribute_value from main.object_attribute_values v join main.object_attributes a
-            on a.id = v.object_attribute_id join main.objects o on o.id = v.object_id where o.description = '#9' and a.description = 'title'""")
-        self.assertEqual(values, [("issue 9",)])
-        self.assertNotIn("commit", [q for q, _ in event_rows(db, "referenced")[0][3]])
-
     def test_push_records_are_off_by_default(self):
         def refuse(repo):
             raise AssertionError("activity requested although push_records is off")
         with patch.object(extractor, "_get_pull_heads", refuse), patch.object(extractor, "_get_repository_activity", refuse):
-            db = extract(tempfile.mkdtemp(), issues=PUSH_ISSUES)
+            db, _ = extract(tempfile.mkdtemp(), issues=PUSH_ISSUES)
         self.assertEqual(event_rows(db, "pushed"), [])
 
 
@@ -523,8 +514,12 @@ def head(opened, closed, ref="b", repo="owner/repo"):
 
 
 class AssignPushesTest(unittest.TestCase):
-    def ids(self, heads, activity):
-        return {n: [r["id"] for r in rs] for n, rs in mapper._assign_pushes(heads, activity, "owner/repo").items()}
+    def ids(self, heads, activity, changes=None):
+        """The updates each pull request gets: from `_assign_pushes`, then `_while_open` with its timeline's closings
+        and reopenings (`changes`; by default its one closing)."""
+        assigned = mapper._assign_pushes(heads, activity, "owner/repo")
+        changes = changes or {n: [(mapper._parse_time(h["closed_at"]), "closed")] if h["closed_at"] else [] for n, h in heads.items()}
+        return {n: [r["id"] for r in mapper._while_open(rs, changes[n])] for n, rs in assigned.items()}
 
     def test_window_rules(self):
         activity = [record(1, "2024-01-01T00:00:00Z", ref="refs/heads/other"),   # the record starts here
@@ -550,13 +545,20 @@ class AssignPushesTest(unittest.TestCase):
                  2: head("2024-01-08T00:00:00Z", "2024-01-10T00:00:00Z")}
         self.assertEqual(self.ids(heads, activity), {1: [], 2: [4, 5, 6]})
 
-    def test_a_reopened_pull_request_keeps_the_updates_after_its_branch_was_restored(self):
-        # closed with its branch deleted, branch created again, reopened, updated, closed for good
+    def test_a_reopened_pull_request_keeps_only_the_updates_made_while_open(self):
+        # closed with its branch deleted, branch created again while closed, reopened, updated, closed for good
         activity = [record(1, "2024-01-01T00:00:00Z", "branch_creation"), record(2, "2024-01-02T00:00:00Z", "force_push"),
                     record(3, "2024-01-03T00:00:00Z", "branch_deletion"), record(4, "2024-01-04T00:00:00Z", "branch_creation"),
                     record(5, "2024-01-05T00:00:00Z", "force_push"), record(6, "2024-01-07T00:00:00Z")]   # after the last closing
         heads = {1: head("2024-01-01T00:00:01Z", "2024-01-06T00:00:00Z")}
-        self.assertEqual(self.ids(heads, activity), {1: [1, 2, 4, 5]})
+        t = mapper._parse_time
+        changes = {1: [(t("2024-01-03T00:00:00Z"), "closed"), (t("2024-01-04T12:00:00Z"), "reopened"), (t("2024-01-06T00:00:00Z"), "closed")]}
+        self.assertEqual(self.ids(heads, activity, changes), {1: [1, 2, 5]})
+
+    def test_an_update_at_the_closing_counts_as_made_while_open(self):
+        t = mapper._parse_time
+        records = [record(1, "2024-01-02T00:00:00Z"), record(2, "2024-01-03T00:00:00Z")]
+        self.assertEqual([r["id"] for r in mapper._while_open(records, [(t("2024-01-02T00:00:00Z"), "closed")])], [1])
 
     def test_an_uncovered_pull_request_still_bounds_the_next_one(self):
         activity = [record(1, "2024-01-01T00:00:00Z", ref="refs/heads/other"), record(2, "2024-01-03T00:00:00Z"),   # #1's
@@ -572,3 +574,32 @@ class AssignPushesTest(unittest.TestCase):
 
     def test_no_activity(self):
         self.assertEqual(mapper._assign_pushes({1: head("2024-01-01T00:00:00Z", None)}, [], "owner/repo"), {})
+
+
+class UnlistedIssuesTest(unittest.TestCase):
+    def test_issues_the_listing_skips_are_requested_by_number(self):
+        url = "https://api.github.com/repos/owner/repo"
+        answers = {4: {"number": 4, "repository_url": url, "state": "closed"},
+                   2: GithubException(404, {"message": "Not Found"}, None),       # deleted, or a discussion
+                   1: RuntimeError("Github server redirected from https protocol to , please correct ...")}   # transferred
+
+        class Lazy:
+            def __init__(self, number):
+                self.number = number
+
+            @property
+            def raw_data(self):
+                answer = answers[self.number]
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+        repo = SimpleNamespace(url=url, get_issue=Lazy)
+        listed = [SimpleNamespace(number=5), SimpleNamespace(number=3)]
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True)], [5, 3, 4])
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, False, True)], [5, 3, 4])   # between 3 and 5 only
+        answers[4] = dict(answers[4], state="open")
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True)], [5, 3])     # closed issues only
+
+
+if __name__ == "__main__":
+    unittest.main()

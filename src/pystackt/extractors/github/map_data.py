@@ -13,14 +13,13 @@ def _nested(data:dict, *path):
     return data
 
 
-# Event attributes kept from timeline events in addition to `author_association` (when `extended_attributes=True`).
+# Event attributes kept from timeline events in addition to `author_association`.
 # Each value describes the event itself, at the time it happened. They are read from timeline events only:
 # the issue payload used for the `created` event holds the *current* milestone and state reason of the issue,
 # which would leak later information into the creation event.
 EXTENDED_EVENT_ATTRIBUTES = {
     'label':        lambda d: _nested(d, 'label', 'name'),                               # labeled, unlabeled
-    'review_state': lambda d: d.get('state') if d.get('event') == 'reviewed' else None,  # approved, changes_requested, commented, dismissed
-    'source_issue': lambda d: _nested(d, 'source', 'issue', 'html_url'),                 # cross-referenced: the issue or PR that mentions this one (any repository)
+    'review_state': lambda d: d.get('state') if d.get('event') == 'reviewed' else None,  # approved, changes_requested, commented (as submitted)
     'commit_id':    lambda d: d.get('commit_id'),                                        # closed, referenced, merged: the commit involved
     'state_reason': lambda d: d.get('state_reason'),                                     # closed, reopened: completed, not_planned, duplicate, reopened
     'milestone':    lambda d: _nested(d, 'milestone', 'title'),                          # milestoned, demilestoned
@@ -72,17 +71,19 @@ def _new_issue_attributes(issue_object:Object,issue_data:dict,object_attributes:
 
 def _get_object_user(user_data:dict,users:dict,object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict,github_access_token:str,is_team:bool=False) -> Object:
     '''Returns a new or existing object of type 'User'. 
-    In case new object is created, it is added to the objects and users dictionaries 
-    and `new_user_attributes` function is called to create and store its attributes.'''
+    In case new object is created, it is added to the objects and users dictionaries
+    and `new_user_attributes` function is called to create and store its attributes.
+    Teams are kept under `("team", id)`: a team and a user can have the same id.'''
 
     user_id = user_data.get("id")
 
     if user_id is None:
         committer_object = _get_object_committer(user_data,users,object_types,objects)
         return committer_object
-    
+
     else:
-        existing_user = users.get(user_id)
+        key = ("team",user_id) if is_team else user_id
+        existing_user = users.get(key)
 
         if existing_user is not None:
             return existing_user
@@ -100,7 +101,7 @@ def _get_object_user(user_data:dict,users:dict,object_types:dict,objects:dict,ob
 
             new_object = Object(object_type,description)
             objects[new_object.id] = new_object
-            users[user_id] = new_object
+            users[key] = new_object
 
             if is_team:
                 _new_team_attributes(new_object,user_data,object_attributes,object_attribute_values)
@@ -185,24 +186,22 @@ def _get_object_committer(user_data:dict,users:dict,object_types:dict,objects:di
             return new_object
         
 
-def _new_object_commit(commit_event_data:dict,object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict,existing_commits:dict=None) -> Object:
+def _new_object_commit(commit_event_data:dict,object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict,existing_commits:dict) -> Object:
     '''Returns a new object of type `commit` and adds it to the objects dictionary.
     Next, calls function `new_commit_attributes` to create and store its attributes.
-    If `existing_commits` (sha -> object) is given, a commit that was already seen (for example in another
-    pull request) is returned instead of creating a second object for the same sha.'''
+    A commit that was already seen (`existing_commits`: sha -> object; for example in another pull request) is
+    returned instead of creating a second object for the same sha.'''
 
     sha = commit_event_data.get('sha')
-    if existing_commits is not None and sha is not None:
-        existing_commit = existing_commits.get(sha)
-        if existing_commit is not None:
-            return existing_commit
+    if sha is not None and sha in existing_commits:
+        return existing_commits[sha]
 
     description = f"sha:{sha}"
     object_type = object_types.get('commit')
 
     new_object = Object(object_type,description)
     objects[new_object.id] = new_object
-    if existing_commits is not None and sha is not None:
+    if sha is not None:
         existing_commits[sha] = new_object
 
     _new_commit_attributes(new_object,commit_event_data,object_attributes,object_attribute_values)
@@ -246,12 +245,11 @@ def _new_event_created(issue_data:dict,event_types:dict,events:dict,event_attrib
     return new_event
 
 
-def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict,return_user_data:bool=False,extended_attributes:bool=False) -> Event:
-    '''Returns new event. Event type is determined by `timeline_event_data`. 
+def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict,return_user_data:bool=False) -> Event:
+    '''Returns new event. Event type is determined by `timeline_event_data`.
     New types are added to `event_types`. New event is added to `events`.
-    Next, calls function `new_issue_attributes` to create and store its attributes.
-    In case `return_user_data` is set to `True`, the user data will be returned as a second argument.
-    In case `extended_attributes` is set to `True`, the attributes in `EXTENDED_EVENT_ATTRIBUTES` are kept as well.'''
+    Next, calls function `new_issue_attributes` to create and store its attributes (with `EXTENDED_EVENT_ATTRIBUTES`).
+    In case `return_user_data` is set to `True`, the user data will be returned as a second argument.'''
 
     event_type_name = timeline_event_data.get('event')
     timestamp = timeline_event_data.get('created_at')
@@ -298,7 +296,7 @@ def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,e
     new_event = Event(event_type,timestamp,f"{event_type_name} ({issue_object.description})")
     events[new_event.id] = new_event
 
-    _new_event_attributes(new_event,timeline_event_data,event_attributes,event_types,event_attribute_values,extended=extended_attributes)
+    _new_event_attributes(new_event,timeline_event_data,event_attributes,event_types,event_attribute_values,extended=True)
 
     if return_user_data:
         return [new_event,user_data]
@@ -308,7 +306,8 @@ def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,e
 
 def _new_event_attributes(new_event:Event,event_data:dict,event_attributes:dict,event_types:dict,event_attribute_values:dict,extended:bool=False) -> None:
     """Sets the attributes of a new event and add them to the event_attribute_values dictionary.
-    With `extended=True`, the attributes in `EXTENDED_EVENT_ATTRIBUTES` are added when the event carries a value.
+    With `extended=True` (timeline events, not the `created` event, whose payload holds the issue's current values),
+    the attributes in `EXTENDED_EVENT_ATTRIBUTES` are added when the event carries a value.
     An extended attribute is defined for an event type only once a value occurs for that type."""
 
     attributes = [['author_association','author_association'],]     # first string is key to get attribute, second string is key to use to extract from event_data
@@ -387,12 +386,11 @@ def _link_object_to_object(from_object:Object,to_object:Object,timestamp,qualifi
     return  new_link
 
 
-# ---------- cross-references (link_cross_references=True) ----------------------------------------------------------
+# ---------- cross-references ---------------------------------------------------------------------------------------
 # The issue or pull request that mentions an extracted issue is in the payload of the `cross-referenced` event
 # (`source.issue`). If it is part of the extraction, the event is linked to its `issue` object. Otherwise (another
-# repository, or this repository but not extracted, for example still open) it becomes a lightweight object of type
-# `external_issue`, with the fields that come with the reference. Object types, attributes and qualifiers are created
-# on first use, so that the output without cross-references is unchanged.
+# repository, or this repository but not extracted) it becomes a lightweight object of type `external_issue`, with the
+# fields that come with the reference. Object types, attributes and qualifiers are created on first use.
 
 EXTERNAL_ISSUE_ATTRIBUTES = [  # attribute, datatype, value from the `source.issue` payload
     ('repository', 'varchar', lambda s: _source_repository(s)),
@@ -516,10 +514,10 @@ def _assign_pushes(pull_heads:dict,activity:list,repository:str) -> dict:
     Covered are pull requests from a branch of `repository` itself (pushes to forks are not in its record) that were
     opened on or after the first record (GitHub keeps the record only from some date on, so an older pull request would
     get only part of its history). A pull request gets the updates of its branch from the branch's creation, or from
-    the closing of an earlier pull request from the same branch if that is later, or else from its own opening; up to its
-    last closing (a pull request reopened after its branch was deleted and restored keeps the updates in between; GitHub
-    closes a pull request whose branch is deleted, so a deletion needs no rule of its own). Pull requests open at the
-    same time from the same branch share its updates."""
+    the closing of an earlier pull request from the same branch if that is later, or else from its own opening. Those
+    made while it was closed are left out by `_while_open`, from its timeline (GitHub closes a pull request whose branch
+    is deleted, so a deletion needs no rule of its own). Pull requests open at the same time from the same branch share
+    its updates."""
 
     if not activity:
         return {}
@@ -539,7 +537,7 @@ def _assign_pushes(pull_heads:dict,activity:list,repository:str) -> dict:
         times = {n:(_parse_time(pull_heads[n]['created_at']),
                     _parse_time(pull_heads[n]['closed_at']) if pull_heads[n].get('closed_at') else None) for n in numbers}
         for number in numbers:
-            opened,closed = times[number]
+            opened = times[number][0]
             if opened < coverage_start:
                 continue
             created = max((t for t,r in branch if r.get('activity_type') == 'branch_creation' and t <= opened),default=None)
@@ -551,8 +549,24 @@ def _assign_pushes(pull_heads:dict,activity:list,repository:str) -> dict:
             else:
                 after,inclusive = opened,True        # the branch's creation is not in the record
             pushes[number] = [r for t,r in branch if r.get('activity_type') in PUSH_RECORD_TYPES
-                              and (t >= after if inclusive else t > after) and (closed is None or t <= closed)]
+                              and (t >= after if inclusive else t > after)]
     return pushes
+
+
+def _while_open(records:list,state_changes:list) -> list:
+    """The branch updates of a pull request (from `_assign_pushes`) that were made while it was open: before its first
+    closing, or after a reopening and up to the next closing. `state_changes` are `(time, 'closed'|'reopened')` from its
+    timeline. An update at the time of a closing counts as made while open."""
+
+    closings = sorted(state_changes)
+    def is_open(t):
+        last = None
+        for when,change in closings:
+            if when >= t:
+                break
+            last = change
+        return last != 'closed'
+    return [r for r in records if is_open(_parse_time(r['timestamp']))]
 
 
 def _parse_time(timestamp:str) -> datetime:
@@ -595,7 +609,7 @@ def _map_pushes(issue_object:Object,records:list,forced_events:list,pending_comm
                 continue
         payload = {'event':'pushed','created_at':record.get('timestamp'),'actor':record.get('actor'),'ref':record.get('ref'),
                    'before':record.get('before'),'after':record.get('after'),'activity_type':record.get('activity_type')}
-        event = _new_timeline_event(issue_object,payload,event_types,events,event_attributes,event_attribute_values,extended_attributes=True)
+        event = _new_timeline_event(issue_object,payload,event_types,events,event_attributes,event_attribute_values)
         if event is None:
             continue
         _link_event_to_object(event,issue_object,'timeline_event','pushed',qualifiers,event_to_object)
@@ -603,7 +617,7 @@ def _map_pushes(issue_object:Object,records:list,forced_events:list,pending_comm
             actor = _get_object_user(record['actor'],existing_users,object_types,objects,object_attributes,object_attribute_values,github_access_token)
             if actor is not None:
                 _link_event_to_object(event,actor,'actor','actor',qualifiers,event_to_object)
-        if pending_commit_links is not None and record.get('after'):
+        if record.get('after'):
             pending_commit_links[event.id] = (event,record['after'],'head',"branch head after the update")
         counts['pushed'] += 1
     return counts

@@ -235,39 +235,9 @@ def _get_object_type_unpivoted(schema_in:str="main") -> str:
     return sql_str
 
 
-def _get_attributes(ocel_type:str,is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
-    """Returns list of attribute columns."""
-
-    if is_event:
-        sql_get_unpivoted_data = _get_event_type_unpivoted(schema_in)
-    else:
-        sql_get_unpivoted_data = _get_object_type_unpivoted(schema_in)
-
-    sql_str = """--sql
-        select distinct 
-            attribute_column_name,
-            attribute_datatype
-        from 
-           unpivoted_data
-        where 
-            """ + f"ocel_type_map = '{ocel_type}'" + """--sql
-            and attribute_column_name is not null 
-            and attribute_datatype is not null
-        order by
-            attribute_column_name   -- a fixed column order: `distinct` alone returns rows in any order
-    """
-
-    with _connection(quack_db,con) as quack:
-        unpivoted_data = quack.sql(sql_get_unpivoted_data)
-        attribute_columns = [list(row) for row in quack.sql(sql_str).fetchall()]
-
-    return attribute_columns
-
-
 def _get_attributes_all_types(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="main",con=None) -> dict:
     """Returns {ocel_type_map: list of [attribute column, datatype]} for all event types (`is_event = True`) or
-    object types, in one pass over the unpivoted data instead of one pass per type. Columns are in alphabetical order,
-    as in `_get_attributes`; `_ocel2_type_tables` uses this only for types with at most one attribute column."""
+    object types, in one pass over the unpivoted data instead of one pass per type. Columns are in alphabetical order."""
 
     if is_event:
         sql_get_unpivoted_data = _get_event_type_unpivoted(schema_in)
@@ -303,15 +273,8 @@ def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str
 
     map_types = _get_map_types(quack_db,schema_out,is_event,con=con)
 
-    # Attribute columns of all types in one pass. A type with two or more attribute columns asks `_get_attributes`
-    # again, so that the column order is the one of the per-type query, as before.
     attributes_all_types = _get_attributes_all_types(is_event,quack_db,schema_in,con=con)
-
-    def attributes_of(ocel_type):
-        attribute_columns = attributes_all_types.get(ocel_type,[])
-        if len(attribute_columns) > 1:
-            attribute_columns = _get_attributes(ocel_type,is_event,quack_db,schema_in,schema_out,con=con)
-        return attribute_columns
+    attributes_of = lambda ocel_type: attributes_all_types.get(ocel_type,[])
 
     for ocel_type in map_types:
         if not is_event:
