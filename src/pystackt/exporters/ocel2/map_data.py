@@ -253,6 +253,8 @@ def _get_attributes(ocel_type:str,is_event:bool,quack_db:str="./quack.duckdb",sc
             """ + f"ocel_type_map = '{ocel_type}'" + """--sql
             and attribute_column_name is not null 
             and attribute_datatype is not null
+        order by
+            attribute_column_name   -- a fixed column order: `distinct` alone returns rows in any order
     """
 
     with _connection(quack_db,con) as quack:
@@ -264,8 +266,8 @@ def _get_attributes(ocel_type:str,is_event:bool,quack_db:str="./quack.duckdb",sc
 
 def _get_attributes_all_types(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="main",con=None) -> dict:
     """Returns {ocel_type_map: list of [attribute column, datatype]} for all event types (`is_event = True`) or
-    object types, in one pass over the unpivoted data instead of one pass per type. The order of the columns within
-    a type is not defined here; `_ocel2_type_tables` uses this only for types with at most one attribute column."""
+    object types, in one pass over the unpivoted data instead of one pass per type. Columns are in alphabetical order,
+    as in `_get_attributes`; `_ocel2_type_tables` uses this only for types with at most one attribute column."""
 
     if is_event:
         sql_get_unpivoted_data = _get_event_type_unpivoted(schema_in)
@@ -282,6 +284,9 @@ def _get_attributes_all_types(is_event:bool,quack_db:str="./quack.duckdb",schema
         where
             attribute_column_name is not null
             and attribute_datatype is not null
+        order by
+            ocel_type_map,
+            attribute_column_name
     """
 
     attributes = {}

@@ -332,6 +332,14 @@ class OCEL2ExportTest(unittest.TestCase):
     def tearDown(self):
         self.lite.close()
 
+    def test_attribute_columns_in_alphabetical_order(self):
+        # a fixed order, so that two exports of the same data are the same file
+        for kind in ("event", "object"):
+            for (suffix,) in self.lite.execute(f"select ocel_type_map from {kind}_map_type"):
+                columns = [r[1] for r in self.lite.execute(f'pragma table_info("{kind}_{suffix}")')]
+                attributes = columns[3:] if kind == "object" else columns[2:]
+                self.assertEqual(attributes, sorted(attributes), f"{kind}_{suffix}")
+
     def test_one_initial_row_per_object(self):
         objects = self.lite.execute("select count(*) from object").fetchone()[0]
         initial = 0
