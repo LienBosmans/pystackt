@@ -593,7 +593,7 @@ class UnlistedIssuesTest(unittest.TestCase):
                 if isinstance(answer, Exception):
                     raise answer
                 return answer
-        repo = SimpleNamespace(url=url, get_issue=Lazy)
+        repo = SimpleNamespace(url="/repos/owner/repo", get_issue=Lazy)   # what a lazy client's repository holds
         listed = [SimpleNamespace(number=5), SimpleNamespace(number=3)]
         self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True)], [5, 3, 4])
         self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, False, True)], [5, 3, 4])   # between 3 and 5 only

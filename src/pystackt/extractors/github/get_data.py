@@ -1,4 +1,5 @@
 from functools import lru_cache
+from urllib.parse import urlparse
 
 from github import Github
 from github import Auth
@@ -88,7 +89,9 @@ def _with_unlisted(repo,listing,everything:bool,only_closed:bool):
             if 'redirected' in str(e):
                 continue
             raise
-        if (data.get('repository_url') or '').lower() == repo.url.lower() and (data.get('state') == 'closed' or not only_closed):
+        # a lazy repository holds its URL as a path, a fetched one as a full address
+        if (urlparse(data.get('repository_url') or '').path.lower() == urlparse(repo.url).path.lower()
+                and (data.get('state') == 'closed' or not only_closed)):
             yield issue
 
 def _get_pull_heads(repo) -> dict:
