@@ -9,7 +9,8 @@ from urllib.parse import urlparse
 
 from github import Github
 from github import Auth
-from github.GithubException import GithubException, UnknownObjectException
+from github.GithubException import GithubException, RateLimitExceededException, UnknownObjectException
+from github.Requester import Requester
 
 # GitHub's maximum page size for list endpoints. PyGithub defaults to 30, which triples the number of
 # requests for the issue listing and for every timeline longer than 30 events. Pages are still returned
@@ -193,6 +194,9 @@ NOT_ISSUE_EVENTS = {'IssueComment','PullRequestCommit','PullRequestCommitComment
 FROM_GRAPHQL = {'MentionedEvent':'mentioned','SubscribedEvent':'subscribed','UnsubscribedEvent':'unsubscribed'}
 _ACCOUNT = ('__typename ... on Actor { login url } ... on User { databaseId id } ... on Bot { databaseId id } '
             '... on Mannequin { databaseId id } ... on Organization { databaseId id }')
+# Rate-limit waits for one GraphQL query before it stops with an error, as GitHub asks. Without a time from GitHub they
+# last 1, 2, 4, 8, 16 and 32 minutes.
+RATE_LIMIT_WAITS = 6
 
 _timeline_types = {}       # 'Issue' or 'PullRequest' -> [(item type, GraphQL type)] of the issue events
 _completion = {}           # summary of the completed timelines, see `_reset_completion`
@@ -401,36 +405,60 @@ class _InsufficientScopes(Exception):
 
 
 def _graphql(requester,query:str,variables:dict,attempts:int=5) -> dict:
-    '''Runs a GraphQL query: waits for the rate limit to reset when fewer than 100 points remain, and repeats the query
-    after a server error or a lost connection, waiting 10 s, 30 s, 90 s and 270 s.'''
+    '''Runs a GraphQL query. GraphQL reports a used-up rate limit with status 200, which PyGithub's GithubRetry does not
+    see, so the waits GitHub asks for are made here (see `_rate_limit_wait`) and do not count as attempts. The query also
+    waits for the reset when fewer than 100 points remain. After a server error (GitHub ends a query that runs longer
+    than 10 s with a 502 or 504) or a lost connection, the query is repeated after 10 s, 30 s, 90 s and 270 s.'''
 
-    for attempt in range(attempts):
+    failures = waits = 0
+    while True:
         try:
-            _,body = requester.requestJsonAndCheck("POST",requester.graphql_url,input={"query":query,"variables":variables})
+            headers,body = requester.requestJsonAndCheck("POST",requester.graphql_url,input={"query":query,"variables":variables})
         except (GithubException,OSError) as e:   # requests' connection errors are OSErrors
-            if attempt == attempts - 1 or (isinstance(e,GithubException) and (e.status or 0) < 500):
+            status = getattr(e,'status',None)
+            if isinstance(e,RateLimitExceededException) or status == 429:   # a rate limit that GithubRetry did not wait out
+                headers,body = e.headers or {},{'errors':[{'type':'RATE_LIMITED'}]}
+            elif failures < attempts - 1 and (status is None or status >= 500):
+                time.sleep(10 * 3 ** failures)
+                failures += 1
+                continue
+            else:
                 raise
-            time.sleep(10 * 3 ** attempt)
+        body = body or {}
+        errors = body.get('errors') or []
+        if any(e.get('type') == 'RATE_LIMITED' for e in errors) or Requester.isRateLimitError(body.get('message')):
+            if waits == RATE_LIMIT_WAITS:
+                raise RuntimeError(f"GraphQL rate limit still exceeded after {waits} waits")
+            time.sleep(_rate_limit_wait(headers,waits))
+            waits += 1
             continue
-        errors = (body or {}).get('errors') or []
         scopes = [e for e in errors if e.get('type') == 'INSUFFICIENT_SCOPES']
         if scopes:
             raise _InsufficientScopes(scopes)
-        if any(e.get('type') == 'RATE_LIMITED' for e in errors):
-            time.sleep(60)
-            continue
-        if errors or not (body or {}).get('data'):
+        if errors or not body.get('data'):
             # a query that GraphQL rejects (an error with a code, such as a field it does not know) fails again
-            if attempt == attempts - 1 or any((e.get('extensions') or {}).get('code') for e in errors):
+            if failures == attempts - 1 or any((e.get('extensions') or {}).get('code') for e in errors):
                 raise RuntimeError(f"GraphQL errors: {errors[:3]}")
-            time.sleep(10 * 3 ** attempt)
+            time.sleep(10 * 3 ** failures)
+            failures += 1
             continue
         limit = body['data'].get('rateLimit') or {}
         if limit.get('remaining') is not None and limit['remaining'] < 100:
             reset = datetime.fromisoformat(limit['resetAt'].replace('Z','+00:00'))
             time.sleep(max(0,(reset - datetime.now(timezone.utc)).total_seconds()) + 5)
         return body['data']
-    raise RuntimeError("GraphQL query failed")
+
+
+def _rate_limit_wait(headers:dict,waits:int) -> float:
+    '''Seconds to wait after a rate-limit error, as GitHub's documentation asks: the seconds in `retry-after`, or until
+    the time in `x-ratelimit-reset` when `x-ratelimit-remaining` is 0, and otherwise one minute, doubled at every
+    further wait for the same query.'''
+
+    if str(headers.get('retry-after','')).isdigit():
+        return int(headers['retry-after'])
+    if headers.get('x-ratelimit-remaining') == '0' and str(headers.get('x-ratelimit-reset','')).isdigit():
+        return max(0,int(headers['x-ratelimit-reset']) - time.time()) + 1
+    return 60 * 2 ** waits
 
 
 class _Timeline(list):

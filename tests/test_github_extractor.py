@@ -719,6 +719,27 @@ class LongTimelineTest(unittest.TestCase):
              patch.object(get_data, "_graphql", graphql), self.assertRaises(RuntimeError):
             get_data._timeline_nodes(None, "Issue", "owner", "repo", 5)
 
+    def test_rate_limits_are_waited_out_without_using_attempts(self):
+        reset = 1_700_000_000
+        replies = [({"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)},
+                    {"errors": [{"type": "RATE_LIMITED", "message": "API rate limit already exceeded"}]}),
+                   ({"retry-after": "30"}, {"message": "You have exceeded a secondary rate limit."})]
+        replies += [({}, {"errors": [{"type": "RATE_LIMITED"}]})] * 4
+        replies.append(({}, {"data": {"repository": {}}}))
+
+        class Requester:
+            graphql_url = "/graphql"
+            def requestJsonAndCheck(self, verb, url, input=None):
+                return replies.pop(0)
+        waits = []
+        with patch.object(get_data.time, "sleep", waits.append), patch.object(get_data.time, "time", lambda: reset - 100):
+            self.assertEqual(get_data._graphql(Requester(), "query", {}), {"repository": {}})
+        self.assertEqual(waits, [101, 30, 240, 480, 960, 1920])   # more waits than attempts, doubling without a time
+
+        replies[:] = [({}, {"errors": [{"type": "RATE_LIMITED"}]})] * (get_data.RATE_LIMIT_WAITS + 1)
+        with patch.object(get_data.time, "sleep", lambda seconds: None), self.assertRaises(RuntimeError):
+            get_data._graphql(Requester(), "query", {})
+
     def test_short_timelines_are_not_completed(self):
         events = [SimpleNamespace(raw_data={"event": "labeled", "created_at": "2024-01-01T01:00:00Z"})] * (get_data.COMPLETE_FROM - 1)
         item = SimpleNamespace(get_timeline=lambda: events)
