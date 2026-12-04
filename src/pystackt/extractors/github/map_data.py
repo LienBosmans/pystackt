@@ -20,6 +20,7 @@ def _nested(data:dict, *path):
 EXTENDED_EVENT_ATTRIBUTES = {
     'label':        lambda d: _nested(d, 'label', 'name'),                               # labeled, unlabeled
     'review_state': lambda d: d.get('state') if d.get('event') == 'reviewed' else None,  # approved, changes_requested, commented (as submitted)
+    'review_id':    lambda d: d.get('id') if d.get('event') == 'reviewed' else _nested(d, 'dismissed_review', 'review_id'),   # reviewed, review_dismissed: GitHub's id of the review
     'commit_id':    lambda d: d.get('commit_id'),                                        # closed, referenced, merged: the commit involved
     'state_reason': lambda d: d.get('state_reason'),                                     # closed, reopened: completed, not_planned, duplicate, reopened
     'milestone':    lambda d: _nested(d, 'milestone', 'title'),                          # milestoned, demilestoned
@@ -276,11 +277,6 @@ def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,e
     elif event_type_name in ('assigned','unassigned'):
         user_data['assignee'] = timeline_event_data.get('assignee')
 
-    elif event_type_name == 'line-commented':
-        if return_user_data: return [None,None] 
-        else: return None
-        # line-commented is multiple events in one, todo
- 
     if (event_type_name is None) or (timestamp is None) or (user_data is None): 
         # timeline_event_data does not follow the generic data mapping, or the exception handled above
         print(f"Couldn't map below event data for {event_type_name}")

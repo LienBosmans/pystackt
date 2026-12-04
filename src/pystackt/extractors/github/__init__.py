@@ -18,6 +18,8 @@ from pystackt.extractors.github.get_data import (  # uses the PyGithub Python li
     _fetch_timeline,
     _register_accounts,
     _reset_profile_cache,
+    _reset_completion,
+    _completion,
     _get_pull_heads,
     _get_repository_activity
 )
@@ -76,8 +78,13 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     every rename). A commit is one object, also when it appears in several issues. Every `cross-referenced` event is
     linked to the issue or pull request that made the reference: an extracted `issue`, or else an `external_issue`
     object (another repository, or not extracted). A `referenced` event is linked (qualifier `commit`) to the commit that
-    made the reference when that commit is extracted. An issue is stored completely or not at all: if mapping fails
-    halfway, everything created for it is removed again.
+    made the reference when that commit is extracted. A `line-commented` or `commit-commented` record gives one event per
+    comment. An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed
+    again.
+
+    GitHub lists at most 310 issue events per item (comments, reviews, commits and cross-references are listed in full).
+    The timeline of an item with at least 200 listed issue events is completed with the later events, found through
+    GraphQL and taken from REST by id (see `_complete_timeline`). Project (V2) events need the token scope read:project.
 
     `push_records` (default False) adds the updates of every pull request's branch from the repository's activity
     record (`GET /repos/{owner}/{repo}/activity`), with GitHub's time: `pushed` events with the branch heads before and
@@ -86,7 +93,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     repository itself (not forks): pull requests outside that coverage get no `pushed` events. Updates made while the
     pull request was closed are left out. It costs one request per 100 pull requests and one per 100 records of the list.
 
-    Returns a summary: the issues skipped because of an error (number -> message) and the push record counts.
+    Returns a summary: the issues skipped because of an error (number -> message), the push record counts and the
+    completed timelines (`completed_timelines`).
     """
 
     # Check if DuckDB database is available first. Don't connect to the database while the script is running!
@@ -108,6 +116,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     # Initiate global id used to generate unique integer id's
     _initiate_global_id()
     _reset_profile_cache()
+    _reset_completion()
 
     # Initiate dictionaries to store data
     object_types = _initiate_object_types()
@@ -361,6 +370,12 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
         schema=schema
     )
 
+    # timelines that may have reached GitHub's limit on listed issue events, completed (see `_complete_timeline`)
+    summary['completed_timelines'] = dict(_completion,items_completed=sorted(_completion['items_completed']),
+                                          events_added=dict(_completion['events_added']),
+                                          types_unavailable=sorted(_completion['types_unavailable']))
+    print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Completed timelines: {summary['completed_timelines']['items_completed']}, "
+          f"events added: {summary['completed_timelines']['events_added']}")
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    All done!")
     return summary
 

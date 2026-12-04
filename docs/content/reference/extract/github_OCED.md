@@ -40,7 +40,7 @@
 
 | Event Type    | Description       |
 |---------------|-------------------|
-| **All GitHub timeline events** (except `line-commented`)  | [See GithHub documentation for more details.](https://docs.github.com/en/rest/using-the-rest-api/issue-event-types) |
+| **All GitHub timeline events**  | [See GithHub documentation for more details.](https://docs.github.com/en/rest/using-the-rest-api/issue-event-types) `line-commented` and `commit-commented` give one event per comment. |
 | **Created**   | For new issues.   |
 | **Pushed**    | An update of a pull request's branch, from the repository activity list (`push_records=True`). |
 
@@ -51,6 +51,7 @@
 | Timeline event    | **author_association**    | Only when available in API response. GitHub computes it when the data is requested, not when the event happened. |
 | Labeled, Unlabeled | **label**                | Label name. |
 | Reviewed          | **review_state**          | `approved`, `changes_requested` or `commented`: the state the review was submitted with, also when it was dismissed later. |
+| Reviewed, Review dismissed | **review_id**    | GitHub's id of the review, which links a dismissal to the review it dismissed. |
 | Closed, Merged, Referenced, Reviewed, Head ref force pushed | **commit_id** | SHA of the commit involved. |
 | Closed, Reopened  | **state_reason**          | For example `completed`, `not_planned` or `duplicate`, when GitHub provides it. |
 | Milestoned, Demilestoned | **milestone**      | Milestone title. |

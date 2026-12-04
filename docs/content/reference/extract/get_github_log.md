@@ -33,7 +33,7 @@ The function returns a summary: the issues skipped because of an error (number: 
 
 
 ### Generating a GitHub Access Token (`GITHUB_ACCESS_TOKEN`)
-To generate a GitHub access token, go to [GitHub Developer Settings](https://github.com/settings/tokens), click **"Generate new token (classic)"**, and proceed without selecting any scopes (leave all checkboxes unchecked). Copy the token and store it securely, as it won’t be shown again.
+To generate a GitHub access token, go to [GitHub Developer Settings](https://github.com/settings/tokens), click **"Generate new token (classic)"**, and proceed without selecting any scopes (leave all checkboxes unchecked), apart from `read:project` if project events of long timelines are needed (see [Long timelines](#long-timelines)). Copy the token and store it securely, as it won’t be shown again.
 
 ### GithHub Repository (`repo_owner`/`repo_name`)
 These values are used to identify the GitHub repository from which the activity data will be extracted. You don't need to own or fork the repository. Permission to view the repository is sufficient, which is always the case for public repositories. If you want to extract data from a private repository, you'll need to create a different access token with a scope that includes read-only access to that repo.
@@ -51,12 +51,20 @@ GitHub's timeline events carry more information than the event type. Besides `au
 |----------------|-------------------------------|-------|
 | `label`        | `labeled`, `unlabeled`        | Label name |
 | `review_state` | `reviewed`                    | `approved`, `changes_requested` or `commented`: the state the review was submitted with, also when it was dismissed later (the dismissal is its own `review_dismissed` event) |
+| `review_id`    | `reviewed`, `review_dismissed` | GitHub's id of the review, which links a dismissal to the review it dismissed |
 | `commit_id`    | `closed`, `referenced`, `merged`, `reviewed`, `head_ref_force_pushed` | SHA of the commit involved, for example the commit that closed an issue |
 | `state_reason` | `closed`, `reopened`          | For example `completed`, `not_planned` or `duplicate`. GitHub leaves it empty for many closures |
 | `milestone`    | `milestoned`, `demilestoned`  | Milestone title |
 | `title_from`, `title_to` | `renamed`           | The title before and after the rename |
 
 These attributes are read from timeline events only. The `created` event is built from the issue itself, whose milestone and state reason describe the issue at extraction time, not at creation. An issue's `title` gets its dated history: the title at opening (the first rename's `title_from`), then the title after every rename.
+
+GitHub's timeline groups the comments on a line of a pull request's diff (`line-commented`) and on a commit (`commit-commented`) into one record without a time of its own. Each of these comments becomes an event of that type, with the comment's time and author.
+
+### Long timelines
+GitHub lists at most 310 issue events per issue or pull request: its REST timeline, its REST event list and GraphQL's timeline all stop at the 310th. Comments, reviews, commits and cross-references are listed in full, so only the other events (labels, mentions, subscriptions, closings, merges and so on) are cut. An item with at least 200 listed issue events is therefore completed from GraphQL's timeline filtered by event type, which also returns the later events (again at most 310 of each type). The events whose node id the REST timeline lacks are added at their place in time. `mentioned`, `subscribed` and `unsubscribed` events are taken from GraphQL, provided that GraphQL gives the same actor as REST for every such event that REST lists for the item. Every other event is requested from REST by its id (`GET /repos/{owner}/{repo}/issues/events/{id}`), which gives it in the timeline's form, with the name a label had at the time (GraphQL gives a renamed label's current name).
+
+Project (V2) events and `converted_from_draft` events need the token scope `read:project`. Without it, the ones past the limit stay missing. The returned summary (`completed_timelines`) lists the completed items, the events added per type, the types that GraphQL lists 310 times for an item (which may lack later events even there), the REST events that GraphQL does not list, and the types that the token could not read. This costs about one GraphQL point per 100 events of an item's most frequent type, and one REST request per added event other than a mention or subscription.
 
 ### Commit objects
 The same commit can appear in several pull requests, for example when work moves to a new pull request. Such a commit is one object that is linked to every pull request in which it appears. A `referenced` event (a commit mentioned the issue) is linked (qualifier `commit`) to the commit that made the reference when that commit is one of the extracted commits.

@@ -3,7 +3,9 @@ boundary is replaced by fake payloads shaped like GitHub's REST responses.
 
 Run from the repository root:  python -m unittest discover -s tests
 """
+import base64
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -599,6 +601,158 @@ class UnlistedIssuesTest(unittest.TestCase):
         self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, False, True)], [5, 3, 4])   # between 3 and 5 only
         answers[4] = dict(answers[4], state="open")
         self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True)], [5, 3])     # closed issues only
+
+
+def node_id(graphql_type, database_id):
+    """An older-format node id: the base64 of "<length>:<type><id>"."""
+    return base64.b64encode(f"0{len(graphql_type)}:{graphql_type}{database_id}".encode()).decode()
+
+
+ALICE_REST = dict(ALICE, node_id="U_alice")
+ALICE_GRAPHQL = {"__typename": "User", "login": "alice", "url": "https://github.com/alice", "databaseId": 1, "id": "U_alice"}
+BOB_GRAPHQL = {"__typename": "User", "login": "bob", "url": "https://github.com/bob", "databaseId": 2, "id": "U_bob"}
+
+
+class LongTimelineTest(unittest.TestCase):
+    """Timelines completed past GitHub's limit of 310 listed issue events (`_complete_timeline`, `_timeline_nodes`)."""
+
+    def setUp(self):
+        get_data._reset_completion()
+
+    def complete(self, rest, nodes, issue_events):
+        """`_complete_timeline` on pull request #5 with the REST timeline `rest`, GraphQL's events `nodes` ({type: [nodes]})
+        and the events that REST returns by id (`issue_events`, {database id: event})."""
+        class Requester:
+            def requestJsonAndCheck(self, verb, url, **kwargs):
+                number = int(url.rsplit("/", 1)[1])
+                if number not in issue_events:
+                    raise UnknownObjectException(404, {"message": "Not Found"}, None)
+                return {}, dict(issue_events[number], issue={"number": 5})
+        item = SimpleNamespace(_rawData={"number": 5, "pull_request": {}}, url="https://api.github.com/repos/owner/repo/issues/5",
+                               _requester=Requester())
+        with patch.object(get_data, "_timeline_nodes", lambda *args: nodes):
+            return [e.raw_data for e in get_data._complete_timeline(item, [SimpleNamespace(raw_data=e) for e in rest])]
+
+    def test_node_ids(self):
+        self.assertEqual(get_data._database_id("MDEyOkxhYmVsZWRFdmVudDkzMDAzOTk5Ng=="), 930039996)   # 012:LabeledEvent930039996
+        self.assertEqual(get_data._database_id("IC_kwDOA3OuhM7nwYWt"), 3888219565)   # MessagePack [0, 57912964, 3888219565]
+        with self.assertRaises(ValueError):
+            get_data._database_id("X_kaFh")   # an array holding a string
+
+    def test_missing_events_are_added_in_time_order(self):
+        labeled, mentioned = node_id("LabeledEvent", 1), node_id("MentionedEvent", 2)
+        rest = [{"event": "labeled", "id": 1, "node_id": labeled, "created_at": "2024-01-01T01:00:00Z", "actor": ALICE_REST,
+                 "label": {"name": "old-name"}},
+                {"event": "mentioned", "id": 2, "node_id": mentioned, "created_at": "2024-01-01T02:00:00Z", "actor": ALICE_REST},
+                {"event": "commented", "id": 3, "node_id": "IC_3", "created_at": "2024-01-01T03:00:00Z", "actor": BOB}]
+        nodes = {"LabeledEvent": [{"id": labeled, "createdAt": "2024-01-01T01:00:00Z"},
+                                  {"id": node_id("LabeledEvent", 4), "createdAt": "2024-01-01T05:00:00Z"}],
+                 "MentionedEvent": [{"id": mentioned, "createdAt": "2024-01-01T02:00:00Z", "actor": ALICE_GRAPHQL},
+                                    {"id": node_id("MentionedEvent", 5), "createdAt": "2024-01-01T04:00:00Z", "actor": BOB_GRAPHQL}],
+                 "MergedEvent": [{"id": node_id("MergedEvent", 6), "createdAt": "2024-01-01T06:00:00Z"}]}
+        issue_events = {4: {"event": "labeled", "id": 4, "node_id": node_id("LabeledEvent", 4), "created_at": "2024-01-01T05:00:00Z",
+                            "actor": ALICE_REST, "label": {"name": "old-name"}},   # the name at the time, which GraphQL lacks
+                        6: {"event": "merged", "id": 6, "node_id": node_id("MergedEvent", 6), "created_at": "2024-01-01T06:00:00Z",
+                            "actor": ALICE_REST, "commit_id": "fff"}}
+        events = self.complete(rest, nodes, issue_events)
+        self.assertEqual([(e["event"], e["created_at"][11:13], e.get("completed_from")) for e in events],
+                         [("labeled", "01", None), ("mentioned", "02", None), ("commented", "03", None),
+                          ("mentioned", "04", "graphql"), ("labeled", "05", "issue_event"), ("merged", "06", "issue_event")])
+        self.assertEqual(events[3]["actor"], {"id": 2, "login": "bob", "html_url": "https://github.com/bob", "type": "User", "node_id": "U_bob"})
+        self.assertEqual(events[4]["label"], {"name": "old-name"})
+        self.assertNotIn("issue", events[5])
+        self.assertEqual(get_data._completion["items_completed"], [5])
+        self.assertEqual(dict(get_data._completion["events_added"]), {"mentioned": 1, "labeled": 1, "merged": 1})
+
+    def test_mentions_are_requested_from_rest_when_graphql_differs(self):
+        mentioned = node_id("MentionedEvent", 2)
+        rest = [{"event": "mentioned", "id": 2, "node_id": mentioned, "created_at": "2024-01-01T02:00:00Z", "actor": None}]
+        nodes = {"MentionedEvent": [{"id": mentioned, "createdAt": "2024-01-01T02:00:00Z", "actor": ALICE_GRAPHQL},
+                                    {"id": node_id("MentionedEvent", 5), "createdAt": "2024-01-01T04:00:00Z", "actor": BOB_GRAPHQL},
+                                    {"id": node_id("MentionedEvent", 7), "createdAt": "2024-01-01T05:00:00Z", "actor": BOB_GRAPHQL}]}
+        issue_events = {5: {"event": "mentioned", "id": 5, "node_id": node_id("MentionedEvent", 5), "created_at": "2024-01-01T04:00:00Z",
+                            "actor": dict(BOB, node_id="U_bob")}}   # REST no longer returns 7
+        events = self.complete(rest, nodes, issue_events)
+        self.assertEqual([(e["id"], e.get("completed_from")) for e in events], [(2, None), (5, "issue_event")])
+        self.assertEqual(get_data._completion["events_unavailable"], {5: [node_id("MentionedEvent", 7)]})
+
+    def test_events_that_only_rest_lists_are_reported(self):
+        rest = [{"event": "added_to_project_v2", "id": 8, "node_id": "ATPV_8", "created_at": "2024-01-01T01:00:00Z", "actor": ALICE_REST}]
+        self.assertEqual(self.complete(rest, {"LabeledEvent": []}, {}), rest)
+        self.assertEqual(get_data._completion["listed_by_rest_only"], {5: {"added_to_project_v2": 1}})
+        self.assertEqual(get_data._completion["items_completed"], [])
+
+    def test_refused_types_are_left_out_and_pages_continue(self):
+        types = [("LABELED_EVENT", "LabeledEvent"), ("ADDED_TO_PROJECT_V2_EVENT", "AddedToProjectV2Event"),
+                 ("MENTIONED_EVENT", "MentionedEvent")]
+        queries = []
+
+        def graphql(requester, query, variables):
+            queries.append(query)
+            lines = query.split("\n")
+            refused = [n for n, line in enumerate(lines, 1) if "ADDED_TO_PROJECT_V2_EVENT" in line]
+            if refused:
+                raise get_data._InsufficientScopes([{"type": "INSUFFICIENT_SCOPES", "message": "read:project",
+                                                     "locations": [{"line": n, "column": 99}]} for n in refused])
+            item = {}
+            for line in lines:
+                found = re.match(r"t(\d+): timelineItems.*itemTypes: \[(\w+)\]", line)
+                if found:
+                    first_page = variables[f"c{found.group(1)}"] is None
+                    more = found.group(2) == "MENTIONED_EVENT" and first_page
+                    item[f"t{found.group(1)}"] = {"pageInfo": {"hasNextPage": more, "endCursor": "next" if more else None},
+                                                  "nodes": [{"id": f"{found.group(2)}-{'1' if first_page else '2'}"}]}
+            return {"repository": {"pullRequest": item}}
+
+        with patch.object(get_data, "_types_of", lambda requester, kind: types), patch.object(get_data, "_graphql", graphql):
+            found = get_data._timeline_nodes(None, "PullRequest", "owner", "repo", 5)
+        self.assertEqual(found, {"LabeledEvent": [{"id": "LABELED_EVENT-1"}],
+                                 "MentionedEvent": [{"id": "MENTIONED_EVENT-1"}, {"id": "MENTIONED_EVENT-2"}]})
+        self.assertEqual(get_data._completion["types_unavailable"], {"AddedToProjectV2Event"})
+        self.assertEqual(len(queries), 3)   # refused, both types, then the second page of mentions only
+        self.assertEqual(queries[2].count("timelineItems("), 1)
+
+    def test_refusal_without_location_stops(self):
+        def graphql(requester, query, variables):
+            raise get_data._InsufficientScopes([{"type": "INSUFFICIENT_SCOPES", "message": "read:project"}])
+        with patch.object(get_data, "_types_of", lambda requester, kind: [("LABELED_EVENT", "LabeledEvent")]), \
+             patch.object(get_data, "_graphql", graphql), self.assertRaises(RuntimeError):
+            get_data._timeline_nodes(None, "Issue", "owner", "repo", 5)
+
+    def test_short_timelines_are_not_completed(self):
+        events = [SimpleNamespace(raw_data={"event": "labeled", "created_at": "2024-01-01T01:00:00Z"})] * (get_data.COMPLETE_FROM - 1)
+        item = SimpleNamespace(get_timeline=lambda: events)
+        with patch.object(get_data, "_complete_timeline", lambda *args: self.fail("completed a short timeline")):
+            self.assertEqual(len(get_data._get_events(item)), get_data.COMPLETE_FROM - 1)
+
+
+class CommentRecordTest(unittest.TestCase):
+    def test_one_event_per_comment(self):
+        grouped = {"event": "line-commented", "comments": [
+            {"created_at": "2024-01-02T01:10:00Z", "user": BOB, "author_association": "MEMBER"},
+            {"created_at": "2024-01-02T01:20:00Z", "user": ALICE, "author_association": "OWNER"}]}
+        pr = issue(2, "2024-01-02T00:00:00Z", [grouped, {"event": "closed", "created_at": "2024-01-02T04:00:00Z", "actor": ALICE}],
+                   pull_request={"url": "x"})
+        pr.timeline = [e.raw_data for e in get_data._one_event_per_comment(SimpleNamespace(raw_data=e) for e in pr.timeline)]
+        db, _ = extract(tempfile.mkdtemp(), issues=[pr])
+        found = rows(db, """select cast(e.timestamp as varchar), o.description from main.events e
+            join main.event_types t on t.id = e.event_type_id and t.description = 'line-commented'
+            join main.event_to_object l on l.event_id = e.id join main.relation_qualifiers q on q.id = l.qualifier_id
+            join main.objects o on o.id = l.object_id where q.description = 'actor' order by 1""")
+        self.assertEqual(found, [("2024-01-02 01:10:00", "user:2"), ("2024-01-02 01:20:00", "user:1")])
+
+
+class ReviewIdTest(unittest.TestCase):
+    def test_dismissal_names_the_review(self):
+        pr = issue(2, "2024-01-02T00:00:00Z", [
+            {"event": "reviewed", "id": 77, "submitted_at": "2024-01-02T01:00:00Z", "user": BOB, "state": "approved"},
+            {"event": "review_dismissed", "created_at": "2024-01-02T02:00:00Z", "actor": ALICE,
+             "dismissed_review": {"review_id": 77, "state": "approved"}}], pull_request={"url": "x"})
+        db, _ = extract(tempfile.mkdtemp(), issues=[pr])
+        values = rows(db, """select t.description, v.attribute_value from main.event_attribute_values v
+            join main.event_attributes a on a.id = v.event_attribute_id and a.description = 'review_id'
+            join main.events e on e.id = v.event_id join main.event_types t on t.id = e.event_type_id order by 1""")
+        self.assertEqual(values, [("review_dismissed", "77"), ("reviewed", "77")])
 
 
 if __name__ == "__main__":

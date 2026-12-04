@@ -1,4 +1,10 @@
+import base64
+from collections import Counter
+from datetime import datetime, timezone
 from functools import lru_cache
+import re
+import time
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 from github import Github
@@ -146,11 +152,285 @@ def _get_issue_data(issue) -> dict:
         return listing_payload
     return issue.raw_data
 
-def _get_events(issue):
+def _get_events(issue) -> list:
+    '''The item's timeline: GitHub's REST timeline, completed through GraphQL when it may have reached GitHub's limit
+    on listed issue events (see `_complete_timeline`).'''
 
-    events = issue.get_timeline()
-
+    events = list(_one_event_per_comment(issue.get_timeline()))
+    if sum(event.raw_data.get('event') not in LISTED_IN_FULL for event in events) >= COMPLETE_FROM:
+        events = _complete_timeline(issue,events)
     return events
+
+
+def _one_event_per_comment(timeline):
+    '''The timeline with every `line-commented` and `commit-commented` record (comments on a line of the diff or on a
+    commit, grouped, without a time of their own) replaced by one event per comment, with its time and author.'''
+
+    for event in timeline:
+        raw = event.raw_data
+        if raw.get('event') in ('line-commented','commit-commented'):
+            for comment in raw.get('comments') or []:
+                yield SimpleNamespace(raw_data={'event':raw['event'],'created_at':comment.get('created_at'),
+                                                'actor':comment.get('user'),'author_association':comment.get('author_association')})
+        else:
+            yield event
+
+
+# GitHub lists at most 310 issue events per item: the REST timeline, the REST event list and GraphQL's timeline all stop
+# at the 310th, and event types that the timeline does not show count too. Comments, reviews, commits and
+# cross-references are listed in full. GraphQL's timeline filtered by one event type returns the later events, again
+# at most 310 of that type. An item whose REST timeline has at least COMPLETE_FROM issue events is completed from there,
+# which needs one GraphQL query per 100 events of its most frequent type (about one point of the GraphQL rate limit).
+LISTED_IN_FULL = ('commented','reviewed','committed','cross-referenced','line-commented','commit-commented')
+EVENTS_LISTED = 310
+COMPLETE_FROM = 200
+# GraphQL timeline item types that are not issue events (they are listed in full by the REST timeline)
+NOT_ISSUE_EVENTS = {'IssueComment','PullRequestCommit','PullRequestCommitCommentThread','PullRequestReview',
+                    'PullRequestReviewThread','PullRequestRevisionMarker','CrossReferencedEvent'}
+# Event types whose REST form holds only the actor and the time besides the ids, taken from GraphQL. Every other missing
+# event is requested from REST by its id, which gives it in the timeline's form, with the name a label had at the time
+# (GraphQL gives the current name of a renamed label).
+FROM_GRAPHQL = {'MentionedEvent':'mentioned','SubscribedEvent':'subscribed','UnsubscribedEvent':'unsubscribed'}
+_ACCOUNT = ('__typename ... on Actor { login url } ... on User { databaseId id } ... on Bot { databaseId id } '
+            '... on Mannequin { databaseId id } ... on Organization { databaseId id }')
+
+_timeline_types = {}       # 'Issue' or 'PullRequest' -> [(item type, GraphQL type)] of the issue events
+_completion = {}           # summary of the completed timelines, see `_reset_completion`
+
+
+def _reset_completion() -> None:
+    '''Forgets the completed timelines of a previous extraction in the same Python process.'''
+    _completion.clear()
+    _completion.update(items_checked=0,items_completed=[],events_added=Counter(),types_at_listing_limit={},
+                       listed_by_rest_only={},events_unavailable={},types_unavailable=set())
+
+
+_reset_completion()
+
+
+def _complete_timeline(issue,events:list) -> list:
+    '''Adds to `events` (the REST timeline) the issue events that GitHub's listing left out: the events of GraphQL's
+    timeline, filtered by event type, whose node id the REST timeline lacks. Events of the FROM_GRAPHQL types are taken
+    from GraphQL if GraphQL gives the same actor for every event of that type that the REST timeline lists, and every
+    other added event is requested from REST. The added events are placed by time among the REST events and marked
+    `completed_from` ('graphql' or 'issue_event'). `_completion` reports the types with 310 events in GraphQL, which
+    may lack later ones even there (`types_at_listing_limit`), the REST events that GraphQL does not list
+    (`listed_by_rest_only`) and the events that REST did not return (`events_unavailable`).'''
+
+    data = _get_issue_data(issue)
+    number = data['number']
+    kind = 'PullRequest' if data.get('pull_request') else 'Issue'
+    owner,name = urlparse(issue.url).path.split('/')[2:4]
+    requester = issue._requester
+    _completion['items_checked'] += 1
+
+    nodes = _timeline_nodes(requester,kind,owner,name,number)
+    listed = {event.raw_data['node_id']:event.raw_data for event in events if event.raw_data.get('node_id')}
+    in_graphql = {node['id'] for typed in nodes.values() for node in typed}
+    rest_only = Counter(event.raw_data['event'] for event in events
+                        if event.raw_data.get('event') not in LISTED_IN_FULL and event.raw_data.get('node_id') not in in_graphql)
+    if rest_only:
+        _completion['listed_by_rest_only'][number] = dict(rest_only)
+    added = []
+    for graphql_type,typed in nodes.items():
+        if len(typed) >= EVENTS_LISTED:
+            _completion['types_at_listing_limit'].setdefault(number,[]).append(graphql_type)
+        missing = [node for node in typed if node['id'] not in listed]
+        convert = graphql_type in FROM_GRAPHQL and all(
+            _actor_and_time(listed[node['id']]) == _actor_and_time(_from_graphql(graphql_type,node))
+            for node in typed if node['id'] in listed)
+        for node in missing:
+            event = _from_graphql(graphql_type,node) if convert else _issue_event(requester,owner,name,node['id'])
+            if event is None:
+                _completion['events_unavailable'].setdefault(number,[]).append(node['id'])
+            else:
+                added.append(event)
+    if not added:
+        return events
+    _completion['items_completed'].append(number)
+    _completion['events_added'].update(event['event'] for event in added)
+    return _insert_by_time(events,added)
+
+
+def _insert_by_time(events:list,added:list) -> list:
+    '''`events` (REST timeline objects, in GitHub's order) with `added` (REST-shaped dicts) placed before the first
+    REST event that is later. REST events keep their order. A `committed` event (timed by git) does not move the
+    point of insertion.'''
+
+    pending = sorted(added,key=lambda e: e['created_at'])
+    merged,j = [],0
+    for event in events:
+        raw = event.raw_data
+        when = raw.get('submitted_at') if raw.get('event') == 'reviewed' else raw.get('created_at')
+        if when is not None and raw.get('event') != 'committed':
+            while j < len(pending) and pending[j]['created_at'] < when:
+                merged.append(SimpleNamespace(raw_data=pending[j]))
+                j += 1
+        merged.append(event)
+    merged.extend(SimpleNamespace(raw_data=e) for e in pending[j:])
+    return merged
+
+
+def _actor_and_time(event:dict) -> tuple:
+    actor = event.get('actor') or {}
+    return (event.get('event'),event.get('created_at'),*(actor.get(key) for key in ('id','login','html_url','type','node_id')))
+
+
+def _from_graphql(graphql_type:str,node:dict) -> dict:
+    '''A GraphQL event of a FROM_GRAPHQL type in the shape of a REST timeline event.'''
+    account,actor = node.get('actor'),None   # REST, like GraphQL, gives these events of a deleted account no actor
+    if account:
+        login = account.get('login')
+        if account.get('__typename') == 'Bot' and login and not login.endswith('[bot]'):
+            login += '[bot]'   # REST's login of a GitHub App
+        actor = {'id':account.get('databaseId'),'login':login,'html_url':account.get('url'),
+                 'type':account.get('__typename'),'node_id':account.get('id')}
+    return {'event':FROM_GRAPHQL[graphql_type],'node_id':node['id'],'created_at':node['createdAt'],'actor':actor,
+            'completed_from':'graphql'}
+
+
+def _issue_event(requester,owner:str,name:str,node_id:str):
+    '''An issue event from REST by its node id, in the timeline's form (without the issue it belongs to), or None if
+    REST does not return it.'''
+    try:
+        _,event = requester.requestJsonAndCheck("GET",f"/repos/{owner}/{name}/issues/events/{_database_id(node_id)}")
+    except (GithubException,ValueError) as e:
+        if isinstance(e,GithubException) and e.status not in (404,410):
+            raise
+        return None
+    if event.get('node_id') != node_id:
+        return None
+    event.pop('issue',None)
+    event['completed_from'] = 'issue_event'
+    return event
+
+
+def _database_id(node_id:str) -> int:
+    '''The database id in a GitHub node id. An older node id is the base64 of "<length>:<type><id>". A newer one is a
+    prefix, "_" and the base64 (URL alphabet) of a MessagePack array of integers whose last element is the id.'''
+    if '_' not in node_id:
+        found = re.search(rb'(\d+)$',base64.b64decode(node_id))
+        if not found:
+            raise ValueError(f"no id in node id {node_id}")
+        return int(found.group(1))
+    packed = node_id.split('_',1)[1]
+    packed = base64.urlsafe_b64decode(packed + '=' * (-len(packed) % 4))
+    if not 0x90 < packed[0] <= 0x9f:
+        raise ValueError(f"node id {node_id} is not an array")
+    values,i = [],1
+    while i < len(packed):
+        if packed[i] < 0x80:                   # positive fixint
+            values.append(packed[i])
+            i += 1
+        elif 0xcc <= packed[i] <= 0xcf:        # uint 8, 16, 32 or 64
+            size = 1 << (packed[i] - 0xcc)
+            values.append(int.from_bytes(packed[i + 1:i + 1 + size],'big'))
+            i += 1 + size
+        else:
+            raise ValueError(f"node id {node_id} holds more than integers")
+    return values[-1]
+
+
+def _timeline_nodes(requester,kind:str,owner:str,name:str,number:int) -> dict:
+    '''Every issue event of one item from GraphQL, per GraphQL type: {type: [nodes]}, with the node id and the time, and
+    the actor for the FROM_GRAPHQL types. One query asks for 100 events of every type at once, and the next queries
+    continue only the types with more. A type that GraphQL refuses because the token lacks a scope (project V2 events
+    and `ConvertedFromDraftEvent` need read:project) is left out for the rest of the extraction and reported in
+    `_completion['types_unavailable']`.'''
+
+    field = 'pullRequest' if kind == 'PullRequest' else 'issue'
+    found = None
+    while found is None:
+        types = [t for t in _types_of(requester,kind) if t[1] not in _completion['types_unavailable']]
+        found = {graphql_type:[] for _,graphql_type in types}
+        cursors = dict.fromkeys(range(len(types)))
+        while cursors:
+            # one connection per line: GraphQL locates a refused field by its line
+            connections = '\n'.join(f't{i}: timelineItems(first: 100, after: $c{i}, itemTypes: [{types[i][0]}]) '
+                                    f'{{ pageInfo {{ hasNextPage endCursor }} nodes {{ __typename ... on {types[i][1]} '
+                                    f'{{ id createdAt {f"actor {{ {_ACCOUNT} }}" if types[i][1] in FROM_GRAPHQL else ""} }} }} }}'
+                                    for i in cursors)
+            query = (f'query($owner: String!, $name: String!, $number: Int!, {", ".join(f"$c{i}: String" for i in cursors)}) {{\n'
+                     f'rateLimit {{ remaining resetAt }} repository(owner: $owner, name: $name) {{ {field}(number: $number) {{\n'
+                     f'{connections}\n}} }} }}')
+            try:
+                data = _graphql(requester,query,{'owner':owner,'name':name,'number':number,**{f'c{i}':c for i,c in cursors.items()}})
+            except _InsufficientScopes as e:
+                lines = query.split('\n')
+                refused = [re.match(r't(\d+): timelineItems',lines[line - 1]) if line and 0 < line <= len(lines) else None for line in e.lines]
+                if not refused or not all(refused):
+                    raise RuntimeError(f"GraphQL refused fields that are not event types: {e}") from e
+                _completion['types_unavailable'].update(types[int(match.group(1))][1] for match in refused)
+                found = None
+                break
+            item = data['repository'][field]
+            for i in list(cursors):   # a copy: finished types are removed
+                connection = item[f't{i}']
+                found[types[i][1]].extend(node for node in connection['nodes'] if node)
+                if connection['pageInfo']['hasNextPage']:
+                    cursors[i] = connection['pageInfo']['endCursor']
+                else:
+                    del cursors[i]
+    return found
+
+
+def _types_of(requester,kind:str) -> list:
+    '''The issue event types of GraphQL's timeline of an issue or a pull request, read once from the schema:
+    [(item type, GraphQL type)].'''
+
+    if kind not in _timeline_types:
+        data = _graphql(requester,f'''{{ union: __type(name: "{kind}TimelineItems") {{ possibleTypes {{ name fields {{ name }} }} }}
+                                         enum: __type(name: "{kind}TimelineItemsItemType") {{ enumValues {{ name }} }} }}''',{})
+        enum = {value['name'] for value in data['enum']['enumValues']}
+        types = []
+        for graphql_type in data['union']['possibleTypes']:
+            name,fields = graphql_type['name'],{field['name'] for field in graphql_type['fields']}
+            item_type = re.sub(r'(?<=[a-z0-9])(?=[A-Z])','_',name).upper()
+            if name not in NOT_ISSUE_EVENTS and item_type in enum and {'id','createdAt'} <= fields:
+                types.append((item_type,name))
+        _timeline_types[kind] = types
+    return _timeline_types[kind]
+
+
+class _InsufficientScopes(Exception):
+    '''GraphQL refused fields because the token lacks a scope: `lines` holds the line of each refused field in the
+    query (None where GraphQL gave no location).'''
+    def __init__(self,errors):
+        self.lines = [location.get('line') for error in errors for location in error.get('locations') or [{}]]
+        super().__init__(f"token lacks a scope, fields on lines {self.lines}: {errors[0].get('message')}")
+
+
+def _graphql(requester,query:str,variables:dict,attempts:int=5) -> dict:
+    '''Runs a GraphQL query: waits for the rate limit to reset when fewer than 100 points remain, and repeats the query
+    after a server error or a lost connection, waiting 10 s, 30 s, 90 s and 270 s.'''
+
+    for attempt in range(attempts):
+        try:
+            _,body = requester.requestJsonAndCheck("POST",requester.graphql_url,input={"query":query,"variables":variables})
+        except (GithubException,OSError) as e:   # requests' connection errors are OSErrors
+            if attempt == attempts - 1 or (isinstance(e,GithubException) and (e.status or 0) < 500):
+                raise
+            time.sleep(10 * 3 ** attempt)
+            continue
+        errors = (body or {}).get('errors') or []
+        scopes = [e for e in errors if e.get('type') == 'INSUFFICIENT_SCOPES']
+        if scopes:
+            raise _InsufficientScopes(scopes)
+        if any(e.get('type') == 'RATE_LIMITED' for e in errors):
+            time.sleep(60)
+            continue
+        if errors or not (body or {}).get('data'):
+            # a query that GraphQL rejects (an error with a code, such as a field it does not know) fails again
+            if attempt == attempts - 1 or any((e.get('extensions') or {}).get('code') for e in errors):
+                raise RuntimeError(f"GraphQL errors: {errors[:3]}")
+            time.sleep(10 * 3 ** attempt)
+            continue
+        limit = body['data'].get('rateLimit') or {}
+        if limit.get('remaining') is not None and limit['remaining'] < 100:
+            reset = datetime.fromisoformat(limit['resetAt'].replace('Z','+00:00'))
+            time.sleep(max(0,(reset - datetime.now(timezone.utc)).total_seconds()) + 5)
+        return body['data']
+    raise RuntimeError("GraphQL query failed")
 
 
 class _Timeline(list):
