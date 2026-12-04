@@ -11,7 +11,9 @@ from github import Github
 from github import Auth
 from github.GithubException import GithubException, RateLimitExceededException, UnknownObjectException
 from github.GithubRetry import GithubRetry
-from github.Requester import Requester
+from github.Requester import HTTPSRequestsConnectionClass, Requester
+import requests
+from urllib3.exceptions import MaxRetryError
 
 # GitHub's maximum page size for list endpoints. PyGithub defaults to 30, which triples the number of
 # requests for the issue listing and for every timeline longer than 30 events. Pages are still returned
@@ -29,6 +31,26 @@ SECONDS_BETWEEN_REQUESTS = None
 # 40 and 80 s and then 120 s each (urllib3's backoff, about 12 minutes in all).
 RETRY_BACKOFF = 5
 
+# GithubRetry acts before the response body is read. A response that breaks off while it is read (requests'
+# `ChunkedEncodingError`, or a `ConnectionError` such as a read timeout) is not repeated by PyGithub, so the client
+# repeats it, at most this many times in all, after waits of 5, 10, 20 and 40 s.
+BROKEN_READ_ATTEMPTS = 5
+
+
+class _RepeatingConnection(HTTPSRequestsConnectionClass):
+    '''PyGithub's HTTPS connection, which repeats a request whose response broke off while it was read. Every request
+    of the extractor reads (GET, or a GraphQL query), so repeating one changes nothing on GitHub. A `ConnectionError`
+    that wraps urllib3's `MaxRetryError` comes after GithubRetry's own repeats and is raised at once.'''
+
+    def getresponse(self):
+        for attempt in range(BROKEN_READ_ATTEMPTS):
+            try:
+                return super().getresponse()
+            except (requests.exceptions.ChunkedEncodingError,requests.exceptions.ConnectionError) as e:
+                if attempt == BROKEN_READ_ATTEMPTS - 1 or (e.args and isinstance(e.args[0],MaxRetryError)):
+                    raise
+                time.sleep(RETRY_BACKOFF * 2 ** attempt)
+
 
 @lru_cache(maxsize=None)
 def _github_client(github_access_token:str) -> Github:
@@ -38,8 +60,12 @@ def _github_client(github_access_token:str) -> Github:
     because only its URL is used. A user profile is still fetched when its `raw_data` is read.'''
 
     auth = Auth.Token(github_access_token)
-    return Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True,
-                  retry=GithubRetry(backoff_factor=RETRY_BACKOFF))
+    client = Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True,
+                    retry=GithubRetry(backoff_factor=RETRY_BACKOFF))
+    # PyGithub sets the connection class per requester when the client is made (a private attribute, as `_rawData`),
+    # and creates the first connection at the first request, so this client alone uses `_RepeatingConnection`
+    client.requester._Requester__connectionClass = _RepeatingConnection
+    return client
 
 
 def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str):
@@ -482,13 +508,17 @@ def _rate_limit_wait(headers:dict,waits:int) -> float:
 class _Timeline(list):
     '''Timeline events of one item, fetched before the item is mapped. If fetching stopped with an error,
     iterating yields the events received before the error and then raises it: at the same point of the mapping
-    as when the pages are fetched while mapping.'''
+    as when the pages are fetched while mapping, where the item is skipped. `received` gives the events without the
+    error.'''
     error = None
 
     def __iter__(self):
         yield from super().__iter__()
         if self.error is not None:
             raise self.error
+
+    def received(self) -> list:
+        return list(super().__iter__())
 
 
 def _fetch_timeline(get_events,issue) -> _Timeline:

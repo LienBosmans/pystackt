@@ -86,7 +86,8 @@ Git dates of commits do not say when a commit reached GitHub, and rebases rewrit
 - Timelines are fetched 100 items ahead, and the creation dates of the accounts they mention are looked up together: one GraphQL request per 100 accounts instead of one request per account. Accounts that GraphQL does not confirm are looked up one by one as before.
 - Together this needs fewer than half the requests of PyStack't 0.1.0 and less than half the time, with the same output: on the 60 newest closed issues of camunda/camunda-modeler, 62 instead of 150 requests.
 - Accounts that were deleted or suspended still appear on timelines, but their profile can no longer be fetched. Their objects get the attributes that the timeline provides, and the issue is extracted normally.
-- If an issue cannot be extracted (for example after a GitHub error), it is skipped as a whole: nothing that was already mapped for that issue is kept, and the returned summary lists it.
+- Failed requests are repeated. PyGithub's `GithubRetry` repeats a server error or a lost connection after waits of 0, 10, 20, 40 and 80 s and then 120 s each, a response that breaks off while it is read is repeated after 5, 10, 20 and 40 s, and GraphQL's rate limit, which GitHub reports with status 200, is waited out as GitHub's documentation asks.
+- If an issue cannot be extracted (for example after a GitHub error that the repeats do not overcome), it is skipped as a whole: nothing that was already mapped for that issue is kept, and the returned summary lists it. The extraction goes on with the next issue.
 
 ### Intermediate save functionality (`save_after_num_issues`)
 To mitigate the risk of forced system restarts and GitHub API outages, intermediate save functionality was added. Setting it to a reasonable number such as 500 or 1000 does not impact total extraction times and greatly decreases potential disappointment. The default value is 5000.

@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 import duckdb
 from github.GithubException import GithubException, UnknownObjectException
+import requests
+from urllib3.exceptions import MaxRetryError
 
 import pystackt
 import pystackt.extractors.github as extractor
@@ -85,12 +87,13 @@ def fake_profile(user_id, token):
     return PROFILES.get(user_id)   # None for the deleted account, as _get_user_data returns on a 404
 
 
-def extract(folder, issues=None, **options):
+def extract(folder, issues=None, events=None, **options):
     db = os.path.join(folder, "log.duckdb")
     issues = ISSUES if issues is None else issues
+    events = events or (lambda item: [SimpleNamespace(raw_data=e) for e in item.timeline])
     with patch.object(extractor, "_connect_to_github_repo", lambda *args: None), \
          patch.object(extractor, "_get_issues", lambda repo, max_issues, only_closed=True: (issues, len(issues))), \
-         patch.object(extractor, "_get_events", lambda item: [SimpleNamespace(raw_data=e) for e in item.timeline]), \
+         patch.object(extractor, "_get_events", events), \
          patch.object(mapper, "_get_user_data", fake_profile):
         summary = pystackt.get_github_log("offline", "owner", "repo", None, quack_db=db, **options)
     return db, summary
@@ -127,6 +130,48 @@ class GetDataTest(unittest.TestCase):
     def test_client_is_reused(self):
         get_data._github_client.cache_clear()
         self.assertIs(get_data._github_client("token"), get_data._github_client("token"))
+
+    def test_client_repeats_broken_reads(self):
+        """The connection class is a private attribute of PyGithub's requester: this fails if PyGithub renames it."""
+        get_data._github_client.cache_clear()
+        connection = get_data._github_client("token").requester._Requester__createConnection()
+        self.assertIsInstance(connection, get_data._RepeatingConnection)
+        get_data._github_client.cache_clear()
+
+
+class RepeatingConnectionTest(unittest.TestCase):
+    def connection(self, replies):
+        def get(url, **kwargs):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            response = requests.Response()
+            response.status_code, response._content = 200, b"{}"
+            return response
+        connection = get_data._RepeatingConnection("api.github.com")
+        connection.session.get = get
+        connection.request("GET", "/repos/o/r/issues/1/timeline", None, {})
+        return connection
+
+    def test_broken_reads_are_repeated(self):
+        connection = self.connection([requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead"),
+                                      requests.exceptions.ConnectionError("Read timed out"), "ok"])
+        with patch.object(get_data.time, "sleep") as sleep:
+            self.assertEqual(connection.getresponse().status, 200)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [5, 10])
+
+    def test_repeats_end(self):
+        broken = [requests.exceptions.ChunkedEncodingError("Connection broken") for _ in range(get_data.BROKEN_READ_ATTEMPTS)]
+        connection = self.connection(broken)
+        with patch.object(get_data.time, "sleep") as sleep, self.assertRaises(requests.exceptions.ChunkedEncodingError):
+            connection.getresponse()
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [5, 10, 20, 40])
+
+    def test_errors_after_urllib3_repeats_are_raised_at_once(self):
+        connection = self.connection([requests.exceptions.ConnectionError(MaxRetryError(None, "/x")), "ok"])
+        with patch.object(get_data.time, "sleep") as sleep, self.assertRaises(requests.exceptions.ConnectionError):
+            connection.getresponse()
+        sleep.assert_not_called()
 
 
 class BatchProfileTest(unittest.TestCase):
@@ -265,6 +310,20 @@ class ExtractorTest(unittest.TestCase):
         linked = rows(self.db, """select count(distinct l.event_id) from main.event_to_object l join main.objects o
             on o.id = l.object_id where o.description = 'sha:abc'""")
         self.assertEqual(linked, [(2,)])
+
+    def test_failed_timeline_skips_its_item_only(self):
+        """A timeline whose fetch stopped with an error, here a response that broke off, skips its item when the item is
+        mapped, and the extraction goes on."""
+        def events(item):
+            for e in item.timeline:
+                if item.raw_data["number"] == 2 and e["event"] == "labeled":
+                    raise requests.exceptions.ChunkedEncodingError("Connection broken")
+                yield SimpleNamespace(raw_data=e)
+        db, summary = extract(tempfile.mkdtemp(), issues=ISSUES[2:], events=events)
+        self.assertEqual(list(summary["skipped"]), [2])
+        items = {d for d, in rows(db, """select o.description from main.objects o join main.object_types t
+            on t.id = o.object_type_id where t.description in ('issue', 'pull_request')""")}
+        self.assertEqual(items, {"#1"})
 
     def test_failed_issue_leaves_no_trace(self):
         items = {d for d, in rows(self.db, """select o.description from main.objects o join main.object_types t

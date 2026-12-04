@@ -437,8 +437,8 @@ def _issues_with_timelines(issues,lookahead:int=LOOKAHEAD):
             return
         batch_data = [_get_issue_data(issue) for issue in batch]
         timelines = [_fetch_timeline(_get_events,issue) for issue in batch]
-        for issue_data,timeline in zip(batch_data,timelines):
-            _register_accounts(issue_data,timeline)
+        for issue_data,timeline in zip(batch_data,timelines):   # an error of the fetch is raised when the item is mapped
+            _register_accounts(issue_data,timeline.received())
         yield from zip(batch,batch_data,timelines)
 
 
