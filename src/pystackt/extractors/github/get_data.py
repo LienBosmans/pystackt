@@ -188,11 +188,14 @@ def _get_issue_data(issue) -> dict:
 
 def _get_events(issue) -> list:
     '''The item's timeline: GitHub's REST timeline, completed through GraphQL when it may have reached GitHub's limit
-    on listed issue events (see `_complete_timeline`), and with a closing that GitHub lacks (see `_with_closing`).'''
+    on listed issue events (see `_complete_timeline`) and from the comparison of base and head when it lists 250 commits
+    (see `_complete_commits`), and with a closing that GitHub lacks (see `_with_closing`).'''
 
     events = list(_one_event_per_comment(issue.get_timeline()))
     if sum(event.raw_data.get('event') not in LISTED_IN_FULL for event in events) >= COMPLETE_FROM:
         events = _complete_timeline(issue,events)
+    if sum(event.raw_data.get('event') == 'committed' for event in events) >= COMMITS_LISTED:
+        events = _complete_commits(issue,events)
     return _with_closing(_get_issue_data(issue),events)
 
 
@@ -227,13 +230,17 @@ def _one_event_per_comment(timeline):
 
 
 # GitHub lists at most 310 issue events per item: the REST timeline, the REST event list and GraphQL's timeline all stop
-# at the 310th, and event types that the timeline does not show count too. Comments, reviews, commits and
-# cross-references are listed in full. GraphQL's timeline filtered by one event type returns the later events, again
+# at the 310th, and event types that the timeline does not show count too. Comments, reviews and cross-references are
+# listed in full, and commits up to COMMITS_LISTED. GraphQL's timeline filtered by one event type returns the later events, again
 # at most 310 of that type. An item whose REST timeline has at least COMPLETE_FROM issue events is completed from there,
 # which needs one GraphQL query per 100 events of its most frequent type (about one point of the GraphQL rate limit).
 LISTED_IN_FULL = ('commented','reviewed','committed','cross-referenced','line-commented','commit-commented')
 EVENTS_LISTED = 310
 COMPLETE_FROM = 200
+# GitHub's timeline lists at most 250 commits of a pull request, as do its commit list (`GET /pulls/{n}/commits`) and
+# GraphQL's `commits`. The comparison of the pull request's base and head lists every commit when it is read page by
+# page, 100 per request.
+COMMITS_LISTED = 250
 # GraphQL timeline item types that are not issue events (they are listed in full by the REST timeline)
 NOT_ISSUE_EVENTS = {'IssueComment','PullRequestCommit','PullRequestCommitCommentThread','PullRequestReview',
                     'PullRequestReviewThread','PullRequestRevisionMarker','CrossReferencedEvent'}
@@ -255,7 +262,7 @@ def _reset_completion() -> None:
     '''Forgets the completed timelines of a previous extraction in the same Python process.'''
     _completion.clear()
     _completion.update(items_checked=0,items_completed=[],events_added=Counter(),types_at_listing_limit={},
-                       listed_by_rest_only={},events_unavailable={},types_unavailable=set())
+                       listed_by_rest_only={},events_unavailable={},types_unavailable=set(),commits_added={})
 
 
 _reset_completion()
@@ -303,6 +310,31 @@ def _complete_timeline(issue,events:list) -> list:
     _completion['items_completed'].append(number)
     _completion['events_added'].update(event['event'] for event in added)
     return _insert_by_time(events,added)
+
+
+def _complete_commits(issue,events:list) -> list:
+    '''Adds to `events` the commits of a pull request that GitHub's timeline leaves out past COMMITS_LISTED: the commits
+    of the comparison of its base and head (`GET /repos/{owner}/{repo}/compare/{base}...{head}`, page by page) whose SHA
+    the timeline lacks, in the timeline's form, after the last listed commit and marked `completed_from` ('compare').
+    `_completion['commits_added']` gives their number per pull request.'''
+
+    number = _get_issue_data(issue)['number']
+    owner,name = urlparse(issue.url).path.split('/')[2:4]
+    requester = issue._requester
+    _,pull = requester.requestJsonAndCheck("GET",f"/repos/{owner}/{name}/pulls/{number}")
+    listed = {event.raw_data.get('sha') for event in events if event.raw_data.get('event') == 'committed'}
+    added,url,parameters = [],f"/repos/{owner}/{name}/compare/{pull['base']['sha']}...{pull['head']['sha']}",{"per_page":100}
+    while url:
+        headers,page = requester.requestJsonAndCheck("GET",url,parameters=parameters)
+        added += [{'event':'committed','sha':c['sha'],'html_url':c.get('html_url'),'message':c['commit'].get('message'),
+                   'author':c['commit'].get('author'),'committer':c['commit'].get('committer'),'completed_from':'compare'}
+                  for c in page.get('commits') or [] if c['sha'] not in listed]
+        url,parameters = _next_page(headers),None
+    if not added:
+        return events
+    _completion['commits_added'][number] = len(added)
+    last = max(i for i,event in enumerate(events) if event.raw_data.get('event') == 'committed')
+    return events[:last+1] + [SimpleNamespace(raw_data=commit) for commit in added] + events[last+1:]
 
 
 def _insert_by_time(events:list,added:list) -> list:

@@ -27,7 +27,7 @@ EXTENDED_EVENT_ATTRIBUTES = {
     'title_from':   lambda d: _nested(d, 'rename', 'from'),                              # renamed: the title before
     'title_to':     lambda d: _nested(d, 'rename', 'to'),                                # renamed: the title after
     # pushed (with `push_records`): one update of a pull request's branch, from the repository activity list
-    'push_type':    lambda d: d.get('activity_type') if d.get('event') == 'pushed' else None,   # push, force_push, branch_creation, pr_merge
+    'push_type':    lambda d: d.get('activity_type') if d.get('event') == 'pushed' else None,   # push, force_push, branch_creation, pr_merge, merge_queue_merge
     'branch':       lambda d: d.get('ref') if d.get('event') == 'pushed' else None,
     'before_sha':   lambda d: d.get('before') if d.get('event') == 'pushed' else None,
     'after_sha':    lambda d: d.get('after') if d.get('event') == 'pushed' else None,
@@ -147,7 +147,7 @@ def _new_user_attributes(user_object:Object,user_id,partial_user_data,object_att
 
 
 def _new_team_attributes(team_object:Object,team_data:dict,object_attributes:dict,object_attribute_values:dict) -> None:
-    '''Sets the attributes for a new object of type `user` and adds them to the object_attribute_values dictionary.'''
+    '''Sets the attributes for a new object of type `team` and adds them to the object_attribute_values dictionary.'''
 
     attributes = [['team:id','id'],              # first string is key to get attribute, second string is key to use to extract from user_data
                   ['team:slug','slug'],
@@ -383,7 +383,7 @@ def _link_event_to_object(event:Event,object:Object,qualifier_name,description,r
     return  new_link
 
 def _link_object_to_object(from_object:Object,to_object:Object,timestamp,qualifier_name,description,relation_qualifiers:dict,object_to_object:dict) -> ObjectToObjectRelation:
-    '''Returns a new object-to-object link and adds it to the event_to_object dictionary.'''
+    '''Returns a new object-to-object link and adds it to the object_to_object dictionary.'''
     
     new_link = ObjectToObjectRelation(from_object,to_object,relation_qualifiers.get(qualifier_name),timestamp,description)
     object_to_object[new_link.id] = new_link
@@ -393,7 +393,7 @@ def _link_object_to_object(from_object:Object,to_object:Object,timestamp,qualifi
 
 # ---------- cross-references ---------------------------------------------------------------------------------------
 # The issue or pull request that mentions an extracted issue is in the payload of the `cross-referenced` event
-# (`source.issue`). If it is part of the extraction, the event is linked to its `issue` object. Otherwise (another
+# (`source.issue`). If it is part of the extraction, the event is linked to its `issue` or `pull_request` object. Otherwise (another
 # repository, or this repository but not extracted) it becomes a lightweight object of type `external_issue`, with the
 # fields that come with the reference. Object types, attributes and qualifiers are created on first use.
 
@@ -437,7 +437,8 @@ def _get_or_create_qualifier(name:str,relation_qualifiers:dict):
 def _get_object_external_issue(source:dict,external_issues:dict,object_types:dict,objects:dict,object_attributes:dict,
                                object_attribute_values:dict,users:dict,relation_qualifiers:dict,object_to_object:dict,github_access_token:str) -> Object:
     """Returns the `external_issue` object for a referencing issue or pull request outside the extraction (one per URL).
-    Its attributes come from the reference payload, and `state` and `closed_at` are as seen at extraction time."""
+    Its attributes come from the reference payload, and `title`, `state`, `closed_at` and `merged_at` are values at
+    extraction."""
 
     url = source.get('html_url')
     existing = external_issues.get(url)

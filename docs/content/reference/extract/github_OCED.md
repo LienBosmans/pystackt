@@ -11,7 +11,7 @@
 | **Commit**    | Represents individual commits, one object per commit (sha), also when a commit appears in several pull requests. |
 | **External issue** | An issue or pull request outside the extraction (another repository, or not extracted) that references an extracted issue or pull request. |
 
-> **Note:** Commits are often not linked to a GitHub user account. In such cases, the committer's name is used instead of an unique user ID, which may result in multiple user objects for the same person.  
+> **Note:** The committer of a commit is a git identity, not a GitHub account: its name is used instead of a unique user ID, which may result in several user objects for the same person.  
 
 ## Object Attributes  
 
@@ -33,7 +33,7 @@
 | Commit  | **commit_message**  | Commit message describing the changes.                |
 | Commit  | **url**             | URL to view the commit on GitHub.                     |
 | External issue | **repository**, **number**, **kind**, **url**, **title** | Where the referencing item lives and what it is (`issue` or `pull_request`). |
-| External issue | **state**, **opened_at**, **closed_at**, **merged_at** | From the reference payload. `state`, `closed_at` and `merged_at` are values at extraction time. |
+| External issue | **state**, **opened_at**, **closed_at**, **merged_at** | From the reference payload. `title`, `state`, `closed_at` and `merged_at` are values at extraction. |
 
 > **Note:** "Committers" do not have user attributes.  
 
@@ -42,7 +42,7 @@
 | Event Type    | Description       |
 |---------------|-------------------|
 | **All GitHub timeline events**  | [See GithHub documentation for more details.](https://docs.github.com/en/rest/using-the-rest-api/issue-event-types) `line-commented` and `commit-commented` give one event per comment. |
-| **Created**   | For new issues.   |
+| **Created**   | The opening of an issue or pull request.   |
 | **Pushed**    | An update of a pull request's branch, from the repository activity list (`push_records=True`). |
 
 ## Event Attributes  
@@ -74,7 +74,7 @@
 | Review Requested, Review Request Removed      | Team              | **requested_team**        | A team was added or removed as a reviewer.            |
 | Assigned, Unassigned                          | User              | **assignee**              | A user was assigned to or unassigned from an issue.   |
 | Committed                                     | Commit            | **timeline_event**        | A commit was created.                                 |
-| Committed                                     | User              | **committer**             | The committer (a GitHub account or a git identity).   |
+| Committed                                     | User              | **committer**             | The committer (a git identity).   |
 | Referenced                                    | Commit            | **commit**                | The commit that made the reference, when it is extracted. |
 | Pushed                                        | Commit            | **head**                  | The commit at the branch head after the update, when it is extracted. |
 | Cross-referenced                              | Issue, Pull request or External issue | **source** | The issue or pull request that made the reference. |

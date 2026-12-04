@@ -76,16 +76,18 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     Besides `author_association`, events keep label names, review states, commit ids, state reasons, milestone titles
     and the titles before and after a rename (see `EXTENDED_EVENT_ATTRIBUTES`). A review keeps the state it was
     submitted with, also when it was dismissed later. An issue's title gets its dated history (the title at opening, then
-    every rename). A commit is one object, also when it appears in several issues. Every `cross-referenced` event is
+    every rename). A commit is one object, also when it appears in several pull requests. Every `cross-referenced` event is
     linked to the issue or pull request that made the reference: an extracted `issue` or `pull_request`, or else an
     `external_issue` object (another repository, or not extracted). A `referenced` event is linked (qualifier `commit`) to the commit that
     made the reference when that commit is extracted. A `line-commented` or `commit-commented` record gives one event per
     comment. An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed
     again.
 
-    GitHub lists at most 310 issue events per item (comments, reviews, commits and cross-references are listed in full).
+    GitHub lists at most 310 issue events per item (comments, reviews and cross-references are listed in full).
     The timeline of an item with at least 200 listed issue events is completed with the later events, found through
     GraphQL and taken from REST by id (see `_complete_timeline`). Project (V2) events need the token scope read:project.
+    The timeline lists at most 250 commits of a pull request, and a pull request with 250 gets the others from the
+    comparison of its base and head (see `_complete_commits`).
     GitHub has no `closed` event for a few closed items: such an item gets one at its closing time, without an actor and
     with the attribute `inferred_from` set to `closed_at` (see `_with_closing`).
 
@@ -129,10 +131,10 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 
     existing_users = {} # aditional dictionary used to check if a user already exists as an object
     existing_commits = {}       # sha -> commit object, used to create one object per commit
-    issue_objects = {}          # issue number -> issue object, to link cross-references within the repository
+    issue_objects = {}          # item number -> `issue` or `pull_request` object, to link cross-references within the repository
     pending_commit_links = {}   # event id -> (event, sha, qualifier, description), linked to the commit object after the loop
     external_issues = {}        # url -> external_issue object
-    pending_references = {}     # event id -> (event, referenced issue object, source payload), resolved after the loop
+    pending_references = {}     # event id -> (event, referenced item's object, source payload), resolved after the loop
 
     event_types = {}
     events = {}
@@ -246,7 +248,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 
                     for key,value in event_user_data.items():
                         if value is not None:
-                            if key in ('requested_team'): # user and team are different object types, but used similarly which is why they are lumped together as users here
+                            if key == 'requested_team': # user and team are different object types, but used similarly which is why they are lumped together as users here
                                 event_user_object = _get_object_user(value,existing_users,object_types,objects,object_attributes,object_attribute_values,GITHUB_ACCESS_TOKEN,is_team=True)
                             else:
                                 event_user_object = _get_object_user(value,existing_users,object_types,objects,object_attributes,object_attribute_values,GITHUB_ACCESS_TOKEN,is_team=False)

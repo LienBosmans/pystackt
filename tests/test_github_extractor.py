@@ -139,6 +139,38 @@ class GetDataTest(unittest.TestCase):
         get_data._github_client.cache_clear()
 
 
+class CommitCompletionTest(unittest.TestCase):
+    """A pull request whose timeline lists COMMITS_LISTED commits gets the others from the comparison of base and head."""
+
+    def test_commits_past_the_listing_limit_are_added(self):
+        calls = []
+
+        class Requester:
+            def requestJsonAndCheck(self, verb, url, parameters=None):
+                calls.append(url)
+                if url.endswith("/pulls/7"):
+                    return {}, {"base": {"sha": "b0"}, "head": {"sha": "h9"}}
+                page = {"/repos/o/r/compare/b0...h9": ("a1", "a2"), "next": ("a3",)}[url]
+                headers = {"link": '<next>; rel="next"'} if url != "next" else {}
+                return headers, {"commits": [{"sha": s, "html_url": f"https://github.com/o/r/commit/{s}",
+                                              "commit": {"message": s, "author": {"date": "2024-01-01T00:00:00Z"},
+                                                         "committer": {"name": "A", "email": "a@x", "date": "2024-01-01T00:00:00Z"}}}
+                                             for s in page]}
+
+        item = SimpleNamespace(_rawData={"number": 7, "pull_request": {}}, url="https://api.github.com/repos/o/r/issues/7",
+                               _requester=Requester())
+        events = [SimpleNamespace(raw_data={"event": "committed", "sha": "a1"}),
+                  SimpleNamespace(raw_data={"event": "commented", "created_at": "2024-01-02T00:00:00Z"})]
+        get_data._reset_completion()
+        out = [e.raw_data for e in get_data._complete_commits(item, events)]
+        self.assertEqual([e.get("sha") for e in out], ["a1", "a2", "a3", None])
+        self.assertEqual({e.get("completed_from") for e in out[1:3]}, {"compare"})
+        self.assertEqual(out[1]["committer"]["date"], "2024-01-01T00:00:00Z")
+        self.assertEqual(get_data._completion["commits_added"], {7: 2})
+        self.assertEqual(calls, ["/repos/o/r/pulls/7", "/repos/o/r/compare/b0...h9", "next"])
+        get_data._reset_completion()
+
+
 class RepeatingConnectionTest(unittest.TestCase):
     def connection(self, replies):
         def get(url, **kwargs):
