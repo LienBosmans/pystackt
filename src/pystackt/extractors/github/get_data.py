@@ -162,12 +162,28 @@ def _get_issue_data(issue) -> dict:
 
 def _get_events(issue) -> list:
     '''The item's timeline: GitHub's REST timeline, completed through GraphQL when it may have reached GitHub's limit
-    on listed issue events (see `_complete_timeline`).'''
+    on listed issue events (see `_complete_timeline`), and with a closing that GitHub lacks (see `_with_closing`).'''
 
     events = list(_one_event_per_comment(issue.get_timeline()))
     if sum(event.raw_data.get('event') not in LISTED_IN_FULL for event in events) >= COMPLETE_FROM:
         events = _complete_timeline(issue,events)
-    return events
+    return _with_closing(_get_issue_data(issue),events)
+
+
+def _with_closing(issue_data:dict,events:list) -> list:
+    '''GitHub has no `closed` event for a few closed items. When the item is closed and its last `closed` or `reopened`
+    event is not a closing, a `closed` event is added at the item's closing time (`closed_at`), without an actor, with
+    the item's state reason and `inferred_from` set to `closed_at`. A reopening later than `closed_at` means that the
+    item was reopened after the listing, and then nothing is added.'''
+
+    closed_at = issue_data.get('closed_at')
+    if issue_data.get('state') != 'closed' or not closed_at:
+        return events
+    changes = [event.raw_data for event in events if event.raw_data.get('event') in ('closed','reopened')]
+    if changes and (changes[-1]['event'] == 'closed' or (changes[-1].get('created_at') or '') > closed_at):
+        return events
+    return _insert_by_time(events,[{'event':'closed','created_at':closed_at,'actor':None,
+                                    'state_reason':issue_data.get('state_reason'),'inferred_from':'closed_at'}])
 
 
 def _one_event_per_comment(timeline):

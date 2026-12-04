@@ -267,13 +267,23 @@ class ExtractorTest(unittest.TestCase):
         self.assertEqual(linked, [(2,)])
 
     def test_failed_issue_leaves_no_trace(self):
-        issues = {d for d, in rows(self.db, """select o.description from main.objects o join main.object_types t
-            on t.id = o.object_type_id where t.description = 'issue'""")}
-        self.assertEqual(issues, {"#1", "#2", "#3"})
+        items = {d for d, in rows(self.db, """select o.description from main.objects o join main.object_types t
+            on t.id = o.object_type_id where t.description in ('issue', 'pull_request')""")}
+        self.assertEqual(items, {"#1", "#2", "#3"})
         self.assertEqual(rows(self.db, "select count(*) from main.events where description like '%(#4)%'"), [(0,)])
         users = {d for d, in rows(self.db, "select description from main.objects where description like 'user:%'")}
         self.assertNotIn("user:4", users)
         self.assertEqual(list(self.summary["skipped"]), [4])
+
+    def test_issues_and_pull_requests_have_their_own_types(self):
+        types = dict(rows(self.db, """select o.description, t.description from main.objects o join main.object_types t
+            on t.id = o.object_type_id where o.description like '#%'"""))
+        self.assertEqual(types, {"#1": "pull_request", "#2": "pull_request", "#3": "issue"})
+        titles = rows(self.db, """select o.description, v.attribute_value from main.object_attribute_values v
+            join main.object_attributes a on a.id = v.object_attribute_id join main.object_types t on t.id = a.object_type_id
+            join main.objects o on o.id = v.object_id where a.description = 'title' and t.description = 'pull_request'
+            order by 1""")
+        self.assertEqual(titles, [("#1", "issue 1"), ("#2", "issue 2")])
 
     def test_deleted_account_keeps_the_issue(self):
         self.assertEqual(rows(self.db, "select count(*) from main.events where description like '%(#3)%'"), [(4,)])
@@ -742,9 +752,36 @@ class LongTimelineTest(unittest.TestCase):
 
     def test_short_timelines_are_not_completed(self):
         events = [SimpleNamespace(raw_data={"event": "labeled", "created_at": "2024-01-01T01:00:00Z"})] * (get_data.COMPLETE_FROM - 1)
-        item = SimpleNamespace(get_timeline=lambda: events)
+        item = SimpleNamespace(get_timeline=lambda: events, _rawData={"number": 5, "state": "open"})
         with patch.object(get_data, "_complete_timeline", lambda *args: self.fail("completed a short timeline")):
             self.assertEqual(len(get_data._get_events(item)), get_data.COMPLETE_FROM - 1)
+
+
+class ClosingTest(unittest.TestCase):
+    """A closing that GitHub's timeline lacks, added from the item's closing time (`_with_closing`)."""
+
+    CLOSED = {"state": "closed", "closed_at": "2024-01-01T05:00:00Z", "state_reason": "duplicate"}
+
+    def events(self, *raws):
+        return [SimpleNamespace(raw_data=raw) for raw in raws]
+
+    def test_closed_item_without_closing_gets_one(self):
+        labeled = {"event": "labeled", "created_at": "2024-01-01T04:00:00Z"}
+        later = {"event": "commented", "created_at": "2024-01-01T06:00:00Z"}
+        events = [e.raw_data for e in get_data._with_closing(self.CLOSED, self.events(labeled, later))]
+        self.assertEqual(events, [labeled, {"event": "closed", "created_at": "2024-01-01T05:00:00Z", "actor": None,
+                                            "state_reason": "duplicate", "inferred_from": "closed_at"}, later])
+
+    def test_closing_after_the_last_reopening_is_added(self):
+        events = self.events({"event": "closed", "created_at": "2024-01-01T01:00:00Z"},
+                             {"event": "reopened", "created_at": "2024-01-01T02:00:00Z"})
+        self.assertEqual([e.raw_data["event"] for e in get_data._with_closing(self.CLOSED, events)], ["closed", "reopened", "closed"])
+
+    def test_nothing_is_added_otherwise(self):
+        closing = self.events({"event": "closed", "created_at": "2024-01-01T05:00:01Z"})   # a second after closed_at
+        reopened_after_listing = self.events({"event": "reopened", "created_at": "2024-01-01T07:00:00Z"})
+        for item, events in ((self.CLOSED, closing), (self.CLOSED, reopened_after_listing), ({"state": "open"}, [])):
+            self.assertEqual(get_data._with_closing(item, events), events)
 
 
 class CommentRecordTest(unittest.TestCase):

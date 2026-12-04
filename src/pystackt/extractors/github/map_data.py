@@ -31,16 +31,24 @@ EXTENDED_EVENT_ATTRIBUTES = {
     'branch':       lambda d: d.get('ref') if d.get('event') == 'pushed' else None,
     'before_sha':   lambda d: d.get('before') if d.get('event') == 'pushed' else None,
     'after_sha':    lambda d: d.get('after') if d.get('event') == 'pushed' else None,
+    'inferred_from': lambda d: d.get('inferred_from'),                                   # closed: `closed_at` when GitHub has no event for the closing
 }
 
 EVENT_ATTRIBUTE_DATATYPES = {'author_association': 'varchar', **{name: 'varchar' for name in EXTENDED_EVENT_ATTRIBUTES}}
 
+def _item_type(issue_data:dict) -> str:
+    '''The object type of an item of the repository: `pull_request` or `issue`. GitHub's REST API gives a pull request
+    as an issue with a `pull_request` field. The two kinds have their own lifecycles, so object-centric tools see them
+    apart.'''
+    return 'pull_request' if issue_data.get('pull_request') else 'issue'
+
+
 def _new_object_issue(issue_data:dict,object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict) -> Object:
-    '''Returns a new object of type `issue` and adds it to the objects dictionary.
+    '''Returns a new object of type `issue` or `pull_request` (see `_item_type`) and adds it to the objects dictionary.
     Next, calls function `new_issue_attributes` to create and store its attributes.'''
 
     description = f"#{issue_data.get('number')}"
-    object_type = object_types.get('issue')
+    object_type = object_types.get(_item_type(issue_data))
 
     new_object = Object(object_type,description)
     objects[new_object.id] = new_object
@@ -51,11 +59,12 @@ def _new_object_issue(issue_data:dict,object_types:dict,objects:dict,object_attr
 
 
 def _new_issue_attributes(issue_object:Object,issue_data:dict,object_attributes:dict,object_attribute_values:dict) -> None:
-    '''Sets the attributes for a new object of type `issue` and adds them to the object_attribute_values dictionary.'''
-    
-    attributes = [['issue:number','number'],              # first string is key to get attribute, second string is key to use to extract from issue_data
-                  ['issue:title','title'],
-                  ['issue:timeline_url','timeline_url'],]
+    '''Sets the attributes for a new object of type `issue` or `pull_request` and adds them to the object_attribute_values dictionary.'''
+
+    item_type = issue_object.object_type_description
+    attributes = [[f'{item_type}:number','number'],              # first string is key to get attribute, second string is key to use to extract from issue_data
+                  [f'{item_type}:title','title'],
+                  [f'{item_type}:timeline_url','timeline_url'],]
     
     timestamp = issue_data.get('created_at')
     
@@ -487,7 +496,7 @@ def _apply_title_history(issue_object:Object,renames:list,object_attributes:dict
     renames = [rename for rename in renames if rename[1] is not None and rename[2] is not None]
     if not renames:
         return None
-    title_attribute = object_attributes.get('issue:title')
+    title_attribute = object_attributes.get(f'{issue_object.object_type_description}:title')
     for value in reversed(object_attribute_values.values()):   # the issue's own values are among the newest
         if value.object_id == issue_object.id and value.object_attribute_id == title_attribute.id:
             value.attribute_value = renames[0][1]

@@ -4,11 +4,12 @@
 
 | Object Type   | Description                               |
 |---------------|-------------------------------------------|
-| **Issue**     | Includes both pull requests and issues.   |
+| **Issue**     | An issue.                                 |
+| **Pull request** | A pull request. GitHub's REST API gives it as an issue with a `pull_request` field. |
 | **User**      | GitHub user accounts and commit authors.  |
 | **Team**      | Represents GitHub teams.                  |
 | **Commit**    | Represents individual commits, one object per commit (sha), also when a commit appears in several pull requests. |
-| **External issue** | An issue or pull request outside the extraction (another repository, or not extracted) that references an extracted issue. |
+| **External issue** | An issue or pull request outside the extraction (another repository, or not extracted) that references an extracted issue or pull request. |
 
 > **Note:** Commits are often not linked to a GitHub user account. In such cases, the committer's name is used instead of an unique user ID, which may result in multiple user objects for the same person.  
 
@@ -16,9 +17,9 @@
 
 | Object  | Attribute           | Description                                           |
 |---------|---------------------|-------------------------------------------------------|
-| Issue   | **number**          | Unique identifier for the issue or pull request.      |
-| Issue   | **title**           | Title of the issue or pull request: the title at opening, then the title after every rename. |
-| Issue   | **timeline_url**    | URL to the timeline of events related to the issue.   |
+| Issue, Pull request | **number** | Unique identifier for the issue or pull request.      |
+| Issue, Pull request | **title** | Title of the issue or pull request: the title at opening, then the title after every rename. |
+| Issue, Pull request | **timeline_url** | URL to the timeline of events related to the issue.   |
 | User    | **id**              | Unique identifier for the user.                       |
 | User    | **login**           | GitHub username of the user.                          |
 | User    | **type**            | Type of user (e.g., "User" or "Bot").                 |
@@ -57,6 +58,7 @@
 | Milestoned, Demilestoned | **milestone**      | Milestone title. |
 | Renamed           | **title_from**, **title_to** | The title before and after the rename. |
 | Pushed            | **push_type**, **branch**, **before_sha**, **after_sha** | The kind of update, the branch, and its heads before and after. |
+| Closed            | **inferred_from**         | `closed_at` when GitHub has no event for the closing of a closed item: the event is added at the item's closing time, without an actor. |
 
 > **Note:** These attributes are taken from timeline events only, never from the issue itself, because the issue's current milestone and state reason describe it at extraction time.
 
@@ -64,9 +66,9 @@
 
 | Event                                         | Related Object    | Relation                  | Description                                           |
 |-----------------------------------------------|-------------------|---------------------------|-------------------------------------------------------|
-| Created                                       | Issue             | **created**               | An issue or pull request was created.                 | 
+| Created                                       | Issue or Pull request | **created**           | An issue or pull request was created.                 | 
 | Created                                       | User              | **created**               | The user who created the issue or pull request.       |
-| Timeline Event                                | Issue             | **timeline_event**        | The issue or pull request the event belongs to.       |
+| Timeline Event                                | Issue or Pull request | **timeline_event**    | The issue or pull request the event belongs to.       |
 | Timeline Event                                | User              | **actor**                 | The user who performed the action.                    |
 | Review Requested, Review Request Removed      | User              | **requested_reviewer**    | A user was added or removed as a reviewer.            |
 | Review Requested, Review Request Removed      | Team              | **requested_team**        | A team was added or removed as a reviewer.            |
@@ -75,7 +77,7 @@
 | Committed                                     | User              | **committer**             | The committer (a GitHub account or a git identity).   |
 | Referenced                                    | Commit            | **commit**                | The commit that made the reference, when it is extracted. |
 | Pushed                                        | Commit            | **head**                  | The commit at the branch head after the update, when it is extracted. |
-| Cross-referenced                              | Issue or External issue | **source**          | The issue or pull request that made the reference. |
+| Cross-referenced                              | Issue, Pull request or External issue | **source** | The issue or pull request that made the reference. |
 
 > **Note:** actor is not available for the event type `committed`.  
 
@@ -83,11 +85,11 @@
 
 | Object    | Related Object    | Relation                  | Description                                           |
 |-----------|-------------------|---------------------------|-------------------------------------------------------|
-| Issue     | User              | **created**               |                                                       |
-| Issue     | User              | **assignee**              | dynamic, set to `null` when 'Unassigned'              |
-| Issue     | User              | **requested_reviewer**    | dynamic, set to `null` when 'Review Request Removed'  |
-| Issue     | Team              | **requested_team**        | dynamic, set to `null` when 'Review Request Removed'  |
-| Issue     | Issue or External issue | **referenced_by**   | at the time of the cross-reference                    |
+| Issue, Pull request | User    | **created**               |                                                       |
+| Issue, Pull request | User    | **assignee**              | dynamic, set to `null` when 'Unassigned'              |
+| Pull request | User           | **requested_reviewer**    | dynamic, set to `null` when 'Review Request Removed'  |
+| Pull request | Team           | **requested_team**        | dynamic, set to `null` when 'Review Request Removed'  |
+| Issue, Pull request | Issue, Pull request or External issue | **referenced_by** | at the time of the cross-reference                    |
 | External issue | User         | **created**               | the author of the referencing item                    |
 
 

@@ -72,12 +72,13 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     Issues that the listing skips (GitHub's listing leaves out a few) are requested by number. Progress updates will be
     printed every 1% progress and every 5 minutes.
 
+    Issues and pull requests are objects of the types `issue` and `pull_request`, as they have their own lifecycles.
     Besides `author_association`, events keep label names, review states, commit ids, state reasons, milestone titles
     and the titles before and after a rename (see `EXTENDED_EVENT_ATTRIBUTES`). A review keeps the state it was
     submitted with, also when it was dismissed later. An issue's title gets its dated history (the title at opening, then
     every rename). A commit is one object, also when it appears in several issues. Every `cross-referenced` event is
-    linked to the issue or pull request that made the reference: an extracted `issue`, or else an `external_issue`
-    object (another repository, or not extracted). A `referenced` event is linked (qualifier `commit`) to the commit that
+    linked to the issue or pull request that made the reference: an extracted `issue` or `pull_request`, or else an
+    `external_issue` object (another repository, or not extracted). A `referenced` event is linked (qualifier `commit`) to the commit that
     made the reference when that commit is extracted. A `line-commented` or `commit-commented` record gives one event per
     comment. An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed
     again.
@@ -85,6 +86,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     GitHub lists at most 310 issue events per item (comments, reviews, commits and cross-references are listed in full).
     The timeline of an item with at least 200 listed issue events is completed with the later events, found through
     GraphQL and taken from REST by id (see `_complete_timeline`). Project (V2) events need the token scope read:project.
+    GitHub has no `closed` event for a few closed items: such an item gets one at its closing time, without an actor and
+    with the attribute `inferred_from` set to `closed_at` (see `_with_closing`).
 
     `push_records` (default False) adds the updates of every pull request's branch from the repository's activity
     record (`GET /repos/{owner}/{repo}/activity`), with GitHub's time: `pushed` events with the branch heads before and
@@ -178,7 +181,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
         table_sizes = [len(table) for table in growing_tables]
 
         try:
-            # new "issue" object with attributes
+            # new "issue" or "pull_request" object with attributes
             issue_object = _new_object_issue(issue_data,object_types,objects,object_attributes,object_attribute_values)
             issue_objects[issue_number] = issue_object
 
