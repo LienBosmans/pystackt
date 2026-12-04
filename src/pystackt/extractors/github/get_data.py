@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from github import Github
 from github import Auth
 from github.GithubException import GithubException, RateLimitExceededException, UnknownObjectException
+from github.GithubRetry import GithubRetry
 from github.Requester import Requester
 
 # GitHub's maximum page size for list endpoints. PyGithub defaults to 30, which triples the number of
@@ -23,6 +24,11 @@ PER_PAGE = 100
 # about 0.25 s to every request. Rate-limit responses are still handled by PyGithub's GithubRetry.
 SECONDS_BETWEEN_REQUESTS = None
 
+# GithubRetry repeats a request after a server error or a lost connection up to 10 times, by default at once. GitHub
+# ends a request that runs longer than 10 s with a 502 or 504 and asks to try again later, so the repeats wait 0, 10, 20,
+# 40 and 80 s and then 120 s each (urllib3's backoff, about 12 minutes in all).
+RETRY_BACKOFF = 5
+
 
 @lru_cache(maxsize=None)
 def _github_client(github_access_token:str) -> Github:
@@ -32,7 +38,8 @@ def _github_client(github_access_token:str) -> Github:
     because only its URL is used. A user profile is still fetched when its `raw_data` is read.'''
 
     auth = Auth.Token(github_access_token)
-    return Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True)
+    return Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True,
+                  retry=GithubRetry(backoff_factor=RETRY_BACKOFF))
 
 
 def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str):
@@ -407,23 +414,18 @@ class _InsufficientScopes(Exception):
 def _graphql(requester,query:str,variables:dict,attempts:int=5) -> dict:
     '''Runs a GraphQL query. GraphQL reports a used-up rate limit with status 200, which PyGithub's GithubRetry does not
     see, so the waits GitHub asks for are made here (see `_rate_limit_wait`) and do not count as attempts. The query also
-    waits for the reset when fewer than 100 points remain. After a server error (GitHub ends a query that runs longer
-    than 10 s with a 502 or 504) or a lost connection, the query is repeated after 10 s, 30 s, 90 s and 270 s.'''
+    waits for the reset when fewer than 100 points remain. Server errors and lost connections are repeated by the
+    client's GithubRetry (see RETRY_BACKOFF). An answer with errors but no data, such as GraphQL's report of a query
+    stopped after 10 s, is repeated after 10 s, 30 s, 90 s and 270 s.'''
 
     failures = waits = 0
     while True:
         try:
             headers,body = requester.requestJsonAndCheck("POST",requester.graphql_url,input={"query":query,"variables":variables})
-        except (GithubException,OSError) as e:   # requests' connection errors are OSErrors
-            status = getattr(e,'status',None)
-            if isinstance(e,RateLimitExceededException) or status == 429:   # a rate limit that GithubRetry did not wait out
-                headers,body = e.headers or {},{'errors':[{'type':'RATE_LIMITED'}]}
-            elif failures < attempts - 1 and (status is None or status >= 500):
-                time.sleep(10 * 3 ** failures)
-                failures += 1
-                continue
-            else:
+        except GithubException as e:
+            if not (isinstance(e,RateLimitExceededException) or e.status == 429):   # a rate limit that GithubRetry did not wait out
                 raise
+            headers,body = e.headers or {},{'errors':[{'type':'RATE_LIMITED'}]}
         body = body or {}
         errors = body.get('errors') or []
         if any(e.get('type') == 'RATE_LIMITED' for e in errors) or Requester.isRateLimitError(body.get('message')):
