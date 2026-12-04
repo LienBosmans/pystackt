@@ -22,7 +22,7 @@ get_github_log(
 | `GITHUB_ACCESS_TOKEN`  | `str`    | Personal GitHub personal access token for API authentication. |
 | `repo_owner`           | `str`    | Owner of the GitHub repository from which to extract issue activity data. |
 | `repo_name`            | `str`    | Name of the repository from which to extract issue activity data. |
-| `max_issues`           | `int`    | Limits the number of issues to extract. If `None`, data for all closed issues will be collected. |
+| `max_issues`           | `int`    | Limits the number of issues to extract. If `None`, all issues are extracted (only the closed ones with `only_closed=True`). |
 | `save_after_num_issues`| `int`    | Enables intermediate saving after processing this many issues. Prevents data loss from interruptions. Defaults to 5000. |
 | `quack_db`             | `str`    | Path to the DuckDB file where data will be stored using the Stack’t relational schema. A new file is created if it doesn't exist yet. |
 | `schema`               | `str`    | Name of the schema in the DuckDB database file where data will be written. If schema already exists, it will be cleared first. |
@@ -51,8 +51,8 @@ GitHub's timeline events carry more information than the event type. Besides `au
 |----------------|-------------------------------|-------|
 | `label`        | `labeled`, `unlabeled`        | Label name |
 | `review_state` | `reviewed`                    | `approved`, `changes_requested` or `commented`: the state the review was submitted with, also when it was dismissed later (the dismissal is its own `review_dismissed` event) |
-| `commit_id`    | `closed`, `referenced`, `merged` | SHA of the commit involved, for example the commit that closed an issue |
-| `state_reason` | `closed`, `reopened`          | For example `completed`, `not_planned`, `duplicate`; GitHub leaves it empty for many closures |
+| `commit_id`    | `closed`, `referenced`, `merged`, `reviewed`, `head_ref_force_pushed` | SHA of the commit involved, for example the commit that closed an issue |
+| `state_reason` | `closed`, `reopened`          | For example `completed`, `not_planned` or `duplicate`. GitHub leaves it empty for many closures |
 | `milestone`    | `milestoned`, `demilestoned`  | Milestone title |
 | `title_from`, `title_to` | `renamed`           | The title before and after the rename |
 

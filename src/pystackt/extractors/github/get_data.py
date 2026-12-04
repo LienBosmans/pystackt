@@ -67,7 +67,8 @@ def _with_unlisted(repo,listing,everything:bool,only_closed:bool):
     `GET /issues/{number}` returns. Every number below the newest listed one (or, for a partial listing, between the
     oldest and the newest) that the listing did not return is requested once. Numbers without an issue of this
     repository are passed over: deleted issues (404, 410), discussions (404) and issues transferred to another
-    repository (GitHub answers with a redirect to a relative location, which PyGithub refuses with a RuntimeError).'''
+    repository. For a transferred issue GitHub answers with a redirect: PyGithub follows one to a full address, and the
+    repository check below passes the issue over, but refuses one to a relative location with a RuntimeError.'''
 
     seen = set()
     for issue in listing:
