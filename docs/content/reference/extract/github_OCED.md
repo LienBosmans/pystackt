@@ -11,7 +11,7 @@
 | **Commit**    | Represents individual commits, one object per commit (sha), also when a commit appears in several pull requests. |
 | **External issue** | An issue or pull request outside the extraction (another repository, or not extracted) that references an extracted issue or pull request. |
 
-> **Note:** The committer of a commit is a git identity, not a GitHub account: its name is used instead of a unique user ID, which may result in several user objects for the same person.  
+> **Note:** The committer of a commit is a git identity, not a GitHub account: there is one user object per e-mail address, which is not stored, named after the committer (`committer:<name>`). One person can therefore have several such objects, and two of them can share a name. The attributes of an account (`login`, `type`, `url`) are its values at extraction, stamped with the account's creation time.  
 
 ## Object Attributes  
 

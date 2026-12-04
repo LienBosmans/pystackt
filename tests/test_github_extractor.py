@@ -92,7 +92,7 @@ def extract(folder, issues=None, events=None, **options):
     issues = ISSUES if issues is None else issues
     events = events or (lambda item: [SimpleNamespace(raw_data=e) for e in item.timeline])
     with patch.object(extractor, "_connect_to_github_repo", lambda *args: None), \
-         patch.object(extractor, "_get_issues", lambda repo, max_issues, only_closed=True: (issues, len(issues))), \
+         patch.object(extractor, "_get_issues", lambda repo, max_issues, only_closed=True, skipped=None: (issues, len(issues))), \
          patch.object(extractor, "_get_events", events), \
          patch.object(mapper, "_get_user_data", fake_profile):
         summary = pystackt.get_github_log("offline", "owner", "repo", None, quack_db=db, **options)
@@ -149,7 +149,7 @@ class CommitCompletionTest(unittest.TestCase):
             def requestJsonAndCheck(self, verb, url, parameters=None):
                 calls.append(url)
                 if url.endswith("/pulls/7"):
-                    return {}, {"base": {"sha": "b0"}, "head": {"sha": "h9"}}
+                    return {}, {"base": {"sha": "b0"}, "head": {"sha": "h9"}, "commits": 3}
                 page = {"/repos/o/r/compare/b0...h9": ("a1", "a2"), "next": ("a3",)}[url]
                 headers = {"link": '<next>; rel="next"'} if url != "next" else {}
                 return headers, {"commits": [{"sha": s, "html_url": f"https://github.com/o/r/commit/{s}",
@@ -167,8 +167,38 @@ class CommitCompletionTest(unittest.TestCase):
         self.assertEqual({e.get("completed_from") for e in out[1:3]}, {"compare"})
         self.assertEqual(out[1]["committer"]["date"], "2024-01-01T00:00:00Z")
         self.assertEqual(get_data._completion["commits_added"], {7: 2})
+        self.assertEqual(get_data._completion["commits_unmatched"], {})
         self.assertEqual(calls, ["/repos/o/r/pulls/7", "/repos/o/r/compare/b0...h9", "next"])
         get_data._reset_completion()
+
+    def test_completion_starts_at_the_listing_limit(self):
+        completed = []
+        for n in (get_data.COMMITS_LISTED - 1, get_data.COMMITS_LISTED):
+            timeline = [SimpleNamespace(raw_data={"event": "committed", "sha": str(i)}) for i in range(n)]
+            item = SimpleNamespace(_rawData={"number": 7, "state": "open", "pull_request": {}}, get_timeline=lambda t=timeline: t)
+            with patch.object(get_data, "_complete_commits", lambda issue, events: completed.append(len(events)) or events):
+                get_data._get_events(item)
+        self.assertEqual(completed, [get_data.COMMITS_LISTED])
+
+
+class RetryTest(unittest.TestCase):
+    """A rate limit answered with 429 is waited out until the reset, as GithubRetry does for 403."""
+
+    def backoff(self, headers):
+        from urllib3.response import HTTPResponse
+        retry = get_data._Retry(total=3, backoff_factor=get_data.RETRY_BACKOFF)
+        return retry.increment("GET", "/x", response=HTTPResponse(status=429, headers=headers)).get_backoff_time()
+
+    def test_primary_limit_waits_until_the_reset(self):
+        import time
+        wait = self.backoff({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 100)})
+        self.assertTrue(95 <= wait <= 102, wait)
+
+    def test_other_429_waits_like_a_secondary_limit(self):
+        self.assertEqual(self.backoff({}), 60)
+
+    def test_retry_after_is_left_to_urllib3(self):
+        self.assertEqual(self.backoff({"Retry-After": "7"}), 0)
 
 
 class RepeatingConnectionTest(unittest.TestCase):
@@ -361,7 +391,7 @@ class ExtractorTest(unittest.TestCase):
         items = {d for d, in rows(self.db, """select o.description from main.objects o join main.object_types t
             on t.id = o.object_type_id where t.description in ('issue', 'pull_request')""")}
         self.assertEqual(items, {"#1", "#2", "#3"})
-        self.assertEqual(rows(self.db, "select count(*) from main.events where description like '%(#4)%'"), [(0,)])
+        self.assertEqual(rows(self.db, "select count(*) from main.events where description like '%#4%'"), [(0,)])
         users = {d for d, in rows(self.db, "select description from main.objects where description like 'user:%'")}
         self.assertNotIn("user:4", users)
         self.assertEqual(list(self.summary["skipped"]), [4])
@@ -438,7 +468,7 @@ class OCEL2ExportTest(unittest.TestCase):
         self.lite.close()
 
     def test_attribute_columns_in_alphabetical_order(self):
-        # a fixed order, so that two exports of the same data are the same file
+        # a fixed column order, which does not depend on the order in which the attributes first appear
         for kind in ("event", "object"):
             for (suffix,) in self.lite.execute(f"select ocel_type_map from {kind}_map_type"):
                 columns = [r[1] for r in self.lite.execute(f'pragma table_info("{kind}_{suffix}")')]
@@ -696,12 +726,39 @@ class UnlistedIssuesTest(unittest.TestCase):
                 if isinstance(answer, Exception):
                     raise answer
                 return answer
-        repo = SimpleNamespace(url="/repos/owner/repo", get_issue=Lazy)   # what a lazy client's repository holds
+        requested = []
+
+        def get_issue(number):
+            requested.append(number)
+            return Lazy(number)
+        repo = SimpleNamespace(url="/repos/owner/repo", get_issue=get_issue)   # what a lazy client's repository holds
         listed = [SimpleNamespace(number=5), SimpleNamespace(number=3)]
-        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True)], [5, 3, 4])
-        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, False, True)], [5, 3, 4])   # between 3 and 5 only
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True, {})], [5, 3, 4])
+        self.assertEqual(requested, [4, 2, 1])
+        requested.clear()
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, False, True, {})], [5, 3, 4])
+        self.assertEqual(requested, [4])   # between 3 and 5 only
         answers[4] = dict(answers[4], state="open")
-        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True)], [5, 3])     # closed issues only
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True, {})], [5, 3])     # closed issues only
+
+    def test_an_issue_listed_twice_is_yielded_once(self):
+        # an issue opened while the listing is read moves the others down a page
+        repo = SimpleNamespace(url="/repos/owner/repo", get_issue=None)
+        listed = [SimpleNamespace(number=n) for n in (3, 2, 2, 1)]
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, False, {})], [3, 2, 1])
+
+    def test_a_number_that_fails_is_listed_as_skipped(self):
+        class Failing:
+            number = 2
+
+            @property
+            def raw_data(self):
+                raise GithubException(451, {"message": "Unavailable For Legal Reasons"}, None)
+        repo = SimpleNamespace(url="/repos/owner/repo", get_issue=lambda number: Failing())
+        skipped = {}
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, [SimpleNamespace(number=3), SimpleNamespace(number=1)],
+                                                                    True, False, skipped)], [3, 1])
+        self.assertEqual(list(skipped), [2])
 
 
 def node_id(graphql_type, database_id):
@@ -850,6 +907,18 @@ class LongTimelineTest(unittest.TestCase):
 
 class ClosingTest(unittest.TestCase):
     """A closing that GitHub's timeline lacks, added from the item's closing time (`_with_closing`)."""
+
+    def test_added_closing_is_stored_without_an_actor(self):
+        item = issue(5, "2024-04-01T00:00:00Z", [], state="closed", closed_at="2024-04-02T00:00:00Z", state_reason="completed")
+        events = lambda i: get_data._with_closing(i.raw_data, [SimpleNamespace(raw_data=e) for e in i.timeline])
+        with tempfile.TemporaryDirectory() as folder:
+            db, _ = extract(folder, issues=[item], events=events)
+            closings = rows(db, """select e.timestamp, v.attribute_value, (select count(*) from main.event_to_object l
+                join main.relation_qualifiers q on q.id = l.qualifier_id and q.description = 'actor' where l.event_id = e.id)
+                from main.events e join main.event_types t on t.id = e.event_type_id and t.description = 'closed'
+                left join main.event_attribute_values v on v.event_id = e.id
+                left join main.event_attributes a on a.id = v.event_attribute_id where a.description = 'inferred_from'""")
+        self.assertEqual([(str(t)[:19], v, n) for t, v, n in closings], [("2024-04-02 00:00:00", "closed_at", 0)])
 
     CLOSED = {"state": "closed", "closed_at": "2024-01-01T05:00:00Z", "state_reason": "duplicate"}
 

@@ -89,8 +89,8 @@ def _ocel2_event_object(quack_db:str="./quack.duckdb",schema_in:str="main",schem
 
 def _ocel2_object_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
     """Creates the OCEL 2.0 `object_object` table in `schema_out` using the tables in `schema_in` 
-    of the DuckDB database `quack_db`. Only first object-to-object connections are used because 
-    OCEL 2.0 does not support dynamic object-to-object relationships."""
+    of the DuckDB database `quack_db`. OCEL 2.0 has no time on object-to-object relations, so each source, target and
+    qualifier that was ever related gives one row, also when the relation was removed later."""
 
     # Prepare OCEL 2.0 table
     sql_query = """--sql

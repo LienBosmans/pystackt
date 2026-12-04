@@ -29,7 +29,7 @@ get_github_log(
 | `only_closed`          | `bool`   | If `True` (default), only issues and pull requests that are closed are extracted. If `False`, open ones are included too. |
 | `push_records`         | `bool`   | If `True`, the updates of every pull request's branch are added as `pushed` events, from the repository activity list. Defaults to `False`. |
 
-The function returns a summary: the issues skipped because of an error (number: message), with `push_records` the counts of the activity records and `pushed` events, and the completed timelines (see Long timelines).
+The function returns a summary: the issues skipped because of an error (number: message), with `push_records` the counts of the activity records and `pushed` events, and the completed timelines (see Long timelines). The completed timelines are counted when they are fetched, so the counts include an item that was skipped afterwards.
 
 
 ### Generating a GitHub Access Token (`GITHUB_ACCESS_TOKEN`)
@@ -42,7 +42,7 @@ These values are used to identify the GitHub repository from which the activity 
 Because of API rate limits, fetching all activity data from a repo can take a long time. This parameter controls the number of issues for which data will be collected. Setting it to a positive integer `n` will return data from the `n` most recent issues with status "closed" (or in any state, with `only_closed=False`). Setting it to `None` will return the activity data for all of them.
 
 ### Open and closed issues (`only_closed`)
-By default only closed issues and pull requests are extracted, so every trace is complete. With `only_closed=False`, open ones are included as well. Their traces are still running at extraction time (right-censored), which matters for duration and outcome analyses. GitHub's listing leaves out a few issues that can still be requested one by one, so every number that the listing skips is requested once (deleted issues, discussions and issues moved to another repository are passed over).
+By default only closed issues and pull requests are extracted, so every trace is complete. With `only_closed=False`, open ones are included as well. Their traces are still running at extraction time (right-censored), which matters for duration and outcome analyses. GitHub's listing leaves out a few issues that can still be requested one by one, so every number that the listing skips is requested once (deleted issues, discussions and issues moved to another repository are passed over). With `only_closed=True` these numbers include every open issue, which is passed over after its request. The listing is read page by page while the extraction runs, so an issue opened in the meantime makes another one appear twice, and that one is extracted once.
 
 ### Issues and pull requests
 GitHub's REST API gives a pull request as an issue with a `pull_request` field, and issues and pull requests share one sequence of numbers. They have their own lifecycles (reviews, commits and merges only happen on pull requests), so they become objects of two types, `issue` and `pull_request`, with the same attributes (`number`, `title`, `timeline_url`). Object-centric tools then see the two lifecycles apart, and a pull request that refers to an issue is a relation between the two types.
@@ -86,9 +86,9 @@ Git dates of commits do not say when a commit reached GitHub, and rebases rewrit
 ### Speed and robustness
 - Issues are read from the issue listing, without one extra request per issue, and lists are requested 100 items per page. One lazy GitHub client is reused for all requests, and PyGithub's 0.25 s pause before every request is switched off (GitHub asks for pauses only between write requests).
 - Timelines are fetched 100 items ahead, and the creation dates of the accounts they mention are looked up together: one GraphQL request per 100 accounts instead of one request per account. Accounts that GraphQL does not confirm are looked up one by one as before.
-- Together this needs fewer than half the requests of PyStack't 0.1.0 and less than half the time, with the same output: on the 60 newest closed issues of camunda/camunda-modeler, 62 instead of 150 requests.
+- Together this needs fewer than half the requests of PyStack't 0.1.0 and less than half the time, with the same traces: on the 60 newest closed issues of camunda/camunda-modeler, 62 instead of 150 requests.
 - Accounts that were deleted or suspended still appear on timelines, but their profile can no longer be fetched. Their objects get the attributes that the timeline provides, and the issue is extracted normally.
-- Failed requests are repeated. PyGithub's `GithubRetry` repeats a server error or a lost connection after waits of 0, 10, 20, 40 and 80 s and then 120 s each, a response that breaks off while it is read is repeated after 5, 10, 20 and 40 s, and GraphQL's rate limit, which GitHub reports with status 200, is waited out as GitHub's documentation asks.
+- Failed requests are repeated. PyGithub's `GithubRetry` repeats a server error or a lost connection after waits of 0, 10, 20, 40 and 80 s and then 120 s each, about an hour in all, and waits out a rate limit also when GitHub answers it with 429 instead of 403, a response that breaks off while it is read is repeated after 5, 10, 20 and 40 s, and GraphQL's rate limit, which GitHub reports with status 200, is waited out as GitHub's documentation asks.
 - If an issue cannot be extracted (for example after a GitHub error that the repeats do not overcome), it is skipped as a whole: nothing that was already mapped for that issue is kept, and the returned summary lists it. The extraction goes on with the next issue.
 
 ### Intermediate save functionality (`save_after_num_issues`)

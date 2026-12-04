@@ -165,7 +165,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
         _register_accounts({},[SimpleNamespace(raw_data={'actor':r.get('actor')}) for records in pushes.values() for r in records])
 
     # get list of issues
-    issues,num_issues = _get_issues(repo,max_issues,only_closed)
+    issues,num_issues = _get_issues(repo,max_issues,only_closed,summary['skipped'])
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Starting data extraction for approximately {num_issues} issues ...")
 
     # dictionaries that grow while an issue is mapped, used to undo a partially mapped issue

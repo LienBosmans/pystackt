@@ -26,15 +26,37 @@ PER_PAGE = 100
 # about 0.25 s to every request. Rate-limit responses are still handled by PyGithub's GithubRetry.
 SECONDS_BETWEEN_REQUESTS = None
 
-# GithubRetry repeats a request after a server error or a lost connection up to 10 times, by default at once. GitHub
-# ends a request that runs longer than 10 s with a 502 or 504 and asks to try again later, so the repeats wait 0, 10, 20,
-# 40 and 80 s and then 120 s each (urllib3's backoff, about 12 minutes in all).
+# GithubRetry repeats a request after a server error or a lost connection, by default at once and up to 10 times.
+# GitHub ends a request that runs longer than 10 s with a 502 or 504 and asks to try again later, so the repeats wait
+# 0, 10, 20, 40 and 80 s and then 120 s each (urllib3's backoff). RETRY_TOTAL repeats wait about an hour in all, so that
+# an outage of GitHub or of the network shorter than that does not end an extraction that runs for hours.
 RETRY_BACKOFF = 5
+RETRY_TOTAL = 35
 
 # GithubRetry acts before the response body is read. A response that breaks off while it is read (requests'
 # `ChunkedEncodingError`, or a `ConnectionError` such as a read timeout) is not repeated by PyGithub, so the client
 # repeats it, at most this many times in all, after waits of 5, 10, 20 and 40 s.
 BROKEN_READ_ATTEMPTS = 5
+
+
+class _Retry(GithubRetry):
+    '''PyGithub's GithubRetry, which also waits out a rate limit that GitHub answers with 429 instead of 403 (its
+    documentation names both, and GithubRetry repeats a 429 only when it has a `retry-after` header): until
+    `x-ratelimit-reset` when `x-ratelimit-remaining` is 0, and otherwise for `secondary_rate_wait` (60 s).'''
+
+    def __init__(self,**kwargs):
+        kwargs.setdefault('status_forcelist',list(range(500,600)) + [429])
+        super().__init__(**kwargs)
+
+    def increment(self,method=None,url=None,response=None,error=None,_pool=None,_stacktrace=None):
+        retry = super().increment(method,url,response,error,_pool,_stacktrace)
+        if response is not None and response.status == 429 and 'Retry-After' not in response.headers:
+            reset = response.headers.get('X-RateLimit-Reset') or ''
+            wait = (int(reset) - time.time() + 1 if response.headers.get('X-RateLimit-Remaining') == '0' and reset.isdigit()
+                    else self.secondary_rate_wait)
+            wait = max(wait,retry.get_backoff_time())
+            retry.get_backoff_time = lambda: wait
+        return retry
 
 
 class _RepeatingConnection(HTTPSRequestsConnectionClass):
@@ -61,7 +83,7 @@ def _github_client(github_access_token:str) -> Github:
 
     auth = Auth.Token(github_access_token)
     client = Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True,
-                    retry=GithubRetry(backoff_factor=RETRY_BACKOFF))
+                    retry=_Retry(total=RETRY_TOTAL,backoff_factor=RETRY_BACKOFF))
     # PyGithub sets the connection class per requester when the client is made (a private attribute, as `_rawData`),
     # and creates the first connection at the first request, so this client alone uses `_RepeatingConnection`
     client.requester._Requester__connectionClass = _RepeatingConnection
@@ -78,11 +100,11 @@ def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str
 
     return repo
 
-def _get_issues(repo,max_issues:int=10,only_closed:bool=True):
+def _get_issues(repo,max_issues:int=10,only_closed:bool=True,skipped:dict=None):
     '''Get the last (order by creation date) `num_issues` issues from
     the given Github repository. By default the last 10 closed issues are returned.
-    If num_isses is None, then all issues are returned. Issues that the listing skips are added at the end
-    (see `_with_unlisted`).'''
+    If num_isses is None, then all issues are returned. Issues that the listing skips are added at the end, and
+    numbers that cannot be requested go into `skipped` (see `_with_unlisted`).'''
 
     if only_closed:
         state = 'closed'
@@ -99,19 +121,25 @@ def _get_issues(repo,max_issues:int=10,only_closed:bool=True):
     else:
         issue_count = estimated_num_issues
 
-    return _with_unlisted(repo,issues,max_issues is None,only_closed),issue_count
+    return _with_unlisted(repo,issues,max_issues is None,only_closed,{} if skipped is None else skipped),issue_count
 
 
-def _with_unlisted(repo,listing,everything:bool,only_closed:bool):
-    '''Yields the listed issues, then those the listing skipped: GitHub's listing leaves out a few issues that
-    `GET /issues/{number}` returns. Every number below the newest listed one (or, for a partial listing, between the
-    oldest and the newest) that the listing did not return is requested once. Numbers without an issue of this
-    repository are passed over: deleted issues (404, 410), discussions (404) and issues transferred to another
-    repository. For a transferred issue GitHub answers with a redirect: PyGithub follows one to a full address, and the
-    repository check below passes the issue over, but refuses one to a relative location with a RuntimeError.'''
+def _with_unlisted(repo,listing,everything:bool,only_closed:bool,skipped:dict):
+    '''Yields each listed issue once, then those the listing skipped. The listing is read page by page while the
+    extraction runs, newest first, so an issue opened in the meantime moves the others down and the last issue of a
+    page comes again on the next page, while an issue deleted in the meantime moves them up and one is not listed.
+    GitHub's listing also leaves out a few issues that `GET /issues/{number}` returns. Every number below the newest
+    listed one (or, for a partial listing, between the oldest and the newest) that the listing did not return is
+    requested once. With `only_closed`, these include the open issues, which are then passed over. Numbers without an
+    issue of this repository are passed over too: deleted issues (404, 410), discussions (404) and issues transferred
+    to another repository. For a transferred issue GitHub answers with a redirect: PyGithub follows one to a full
+    address, and the repository check below passes the issue over, but refuses one to a relative location with a
+    RuntimeError. A number that fails otherwise goes into `skipped` (number: message), as a skipped issue does.'''
 
     seen = set()
     for issue in listing:
+        if issue.number in seen:
+            continue
         seen.add(issue.number)
         yield issue
     if not seen:
@@ -123,9 +151,9 @@ def _with_unlisted(repo,listing,everything:bool,only_closed:bool):
         try:
             data = issue.raw_data
         except GithubException as e:
-            if e.status in (404, 410):
-                continue
-            raise
+            if e.status not in (404, 410):
+                skipped[number] = f"GitHub error: {e}"
+            continue
         except RuntimeError as e:
             if 'redirected' in str(e):
                 continue
@@ -262,7 +290,8 @@ def _reset_completion() -> None:
     '''Forgets the completed timelines of a previous extraction in the same Python process.'''
     _completion.clear()
     _completion.update(items_checked=0,items_completed=[],events_added=Counter(),types_at_listing_limit={},
-                       listed_by_rest_only={},events_unavailable={},types_unavailable=set(),commits_added={})
+                       listed_by_rest_only={},events_unavailable={},types_unavailable=set(),commits_added={},
+                       commits_unmatched={})
 
 
 _reset_completion()
@@ -273,9 +302,10 @@ def _complete_timeline(issue,events:list) -> list:
     timeline, filtered by event type, whose node id the REST timeline lacks. Events of the FROM_GRAPHQL types are taken
     from GraphQL if GraphQL gives the same actor for every event of that type that the REST timeline lists, and every
     other added event is requested from REST. The added events are placed by time among the REST events and marked
-    `completed_from` ('graphql' or 'issue_event'). `_completion` reports the types with 310 events in GraphQL, which
-    may lack later ones even there (`types_at_listing_limit`), the REST events that GraphQL does not list
-    (`listed_by_rest_only`) and the events that REST did not return (`events_unavailable`).'''
+    `completed_from` ('graphql' or 'issue_event') in their payload, which the log does not store. `_completion`
+    reports the types with 310 events in GraphQL, which may lack later ones even there (`types_at_listing_limit`), the
+    REST events that GraphQL does not list (`listed_by_rest_only`) and the events that REST did not return
+    (`events_unavailable`).'''
 
     data = _get_issue_data(issue)
     number = data['number']
@@ -315,8 +345,9 @@ def _complete_timeline(issue,events:list) -> list:
 def _complete_commits(issue,events:list) -> list:
     '''Adds to `events` the commits of a pull request that GitHub's timeline leaves out past COMMITS_LISTED: the commits
     of the comparison of its base and head (`GET /repos/{owner}/{repo}/compare/{base}...{head}`, page by page) whose SHA
-    the timeline lacks, in the timeline's form, after the last listed commit and marked `completed_from` ('compare').
-    `_completion['commits_added']` gives their number per pull request.'''
+    the timeline lacks, in the timeline's form, after the last listed commit and marked `completed_from` ('compare') in
+    their payload. `_completion['commits_added']` gives their number per pull request, and `commits_unmatched` the pull
+    requests whose own count of commits differs from the listed and added ones together.'''
 
     number = _get_issue_data(issue)['number']
     owner,name = urlparse(issue.url).path.split('/')[2:4]
@@ -330,6 +361,8 @@ def _complete_commits(issue,events:list) -> list:
                    'author':c['commit'].get('author'),'committer':c['commit'].get('committer'),'completed_from':'compare'}
                   for c in page.get('commits') or [] if c['sha'] not in listed]
         url,parameters = _next_page(headers),None
+    if len(listed) + len(added) != pull['commits']:
+        _completion['commits_unmatched'][number] = {'pull_request':pull['commits'],'listed_and_added':len(listed) + len(added)}
     if not added:
         return events
     _completion['commits_added'][number] = len(added)

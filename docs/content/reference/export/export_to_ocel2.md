@@ -37,7 +37,7 @@ Afterwards all tables in `schema_out` will be copied to a SQLite database file d
 
 ### ⚠️ Information loss
 Below is a list of information that is lost when exporting to OCEL 2.0.
-- Since dynamic object-to-object relations are not supported by OCEL 2.0, only the first object-to-object relation qualifiers are used. Changes to object-to-object relations over time are therefore not exported.
+- Since dynamic object-to-object relations are not supported by OCEL 2.0, each source, target and qualifier that was ever related gives one row, also when the relation was removed later (an assignee who was unassigned, for example). Changes to object-to-object relations over time are therefore not exported.
 - Since event-to-object-attribute-value relations are not supported by OCEL 2.0, they are not exported.
 
 ### ℹ️ More information on OCEL 2.0
