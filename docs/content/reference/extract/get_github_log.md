@@ -29,11 +29,11 @@ get_github_log(
 | `only_closed`          | `bool`   | If `True` (default), only issues and pull requests that are closed are extracted. If `False`, open ones are included too. |
 | `push_records`         | `bool`   | If `True`, the updates of every pull request's branch are added as `pushed` events, from the repository activity list. Defaults to `False`. |
 
-The function returns a summary: the issues skipped because of an error (number: message), with `push_records` the counts of the activity records and `pushed` events, and the completed timelines (see Long timelines). The completed timelines are counted when they are fetched, so the counts include an item that was skipped afterwards.
+The function returns a summary: the issues skipped because of an error (number: message), with `push_records` the counts of the activity records and `pushed` events, the completed timelines (see Long timelines), the releases (see Releases) and the counts of what the review list and GraphQL added (`enrichment`, see What GraphQL adds). The completed timelines and the additions are counted when they are fetched, so the counts include an item that was skipped afterwards.
 
 
 ### Generating a GitHub Access Token (`GITHUB_ACCESS_TOKEN`)
-To generate a GitHub access token, go to [GitHub Developer Settings](https://github.com/settings/tokens), click **"Generate new token (classic)"**, and proceed without selecting any scopes (leave all checkboxes unchecked), apart from `read:project` if project events of long timelines are needed (see [Long timelines](#long-timelines)). Copy the token and store it securely, as it won’t be shown again.
+To generate a GitHub access token, go to [GitHub Developer Settings](https://github.com/settings/tokens), click **"Generate new token (classic)"**, and proceed without selecting any scopes (leave all checkboxes unchecked), apart from `read:project`, which GraphQL needs for the projects and statuses of board events (see [What GraphQL adds](#what-graphql-adds)) and for the project events of long timelines (see [Long timelines](#long-timelines)). Copy the token and store it securely, as it won’t be shown again.
 
 ### GithHub Repository (`repo_owner`/`repo_name`)
 These values are used to identify the GitHub repository from which the activity data will be extracted. You don't need to own or fork the repository. Permission to view the repository is sufficient, which is always the case for public repositories. If you want to extract data from a private repository, you'll need to create a different access token with a scope that includes read-only access to that repo.
@@ -60,8 +60,13 @@ GitHub's timeline events carry more information than the event type. Besides `au
 | `milestone`    | `milestoned`, `demilestoned`  | Milestone title |
 | `title_from`, `title_to` | `renamed`           | The title before and after the rename |
 | `inferred_from` | `closed`                     | `closed_at` on a closing that GitHub has no event for (see below) |
+| `commands`     | `created`, `commented`, `reviewed` | The command lines of the description, comment or review as first written, one per line (see Commands) |
+| `via_app`      | any                           | The GitHub App through which the event was made, such as `copilot-pull-request-reviewer` or `copilot-swe-agent` |
+| `status_from`, `status_to` | `project_v2_item_status_changed` | The status on the board before and after (see What GraphQL adds) |
+| `automated`    | project (V2) events           | `true` if the project's own automation made the change |
+| `base_from`, `base_to` | `base_ref_changed`, `automatic_base_change_succeeded` | The target branch before and after |
 
-These attributes are read from timeline events only. The `created` event is built from the issue itself, whose milestone and state reason describe the issue at extraction time, not at creation. An issue's `title` gets its dated history: the title at opening (the first rename's `title_from`), then the title after every rename.
+These attributes are read from timeline events only. The `created` event is built from the issue itself, whose milestone and state reason describe the issue at extraction time, not at creation, so it gets only `commands` (from the description as first written) and `via_app`. An issue's `title` gets its dated history: the title at opening (the first rename's `title_from`), then the title after every rename.
 
 GitHub's timeline groups the comments on a line of a pull request's diff (`line-commented`) and on a commit (`commit-commented`) into one record without a time of its own. Each of these comments becomes an event of that type, with the comment's time and author.
 
@@ -73,6 +78,29 @@ GitHub lists at most 310 issue events per issue or pull request: its REST timeli
 Project (V2) events and `converted_from_draft` events need the token scope `read:project`. Without it, the ones past the limit stay missing. The returned summary (`completed_timelines`) lists the completed items, the events added per type, the types that GraphQL lists 310 times for an item (which may lack later events even there), the REST events that GraphQL does not list, and the types that the token could not read. This costs about one GraphQL point per 100 events of an item's most frequent type, and one REST request per added event other than a mention or subscription.
 
 The timeline lists at most 250 commits of a pull request, as do the pull request's commit list and GraphQL. A pull request with 250 listed commits gets the others from the comparison of its base and head (`GET /repos/{owner}/{repo}/compare/{base}...{head}`, read page by page), in the timeline's form, after the listed commits. The summary gives their number per pull request (`commits_added`). This costs one request for the pull request and one per 100 commits.
+
+### Reviews
+GitHub's timeline leaves out reviews that consist only of replies in review threads. Every pull request's reviews are therefore also read from its review list (`GET /repos/{owner}/{repo}/pulls/{n}/reviews`), and those that the timeline lacks are added at their time as `reviewed` events, with the state in lower case as in the timeline. Pending reviews, which only their author sees, are passed over. The summary gives their number per pull request (`enrichment.reviews_added`). This costs one request per pull request and one per further 100 reviews.
+
+### What GraphQL adds
+The REST form of some events lacks what they refer to. Before a batch of items is mapped, GraphQL's timeline of each item that has such events is read, filtered by these types, and its events are matched to the REST events by node id:
+
+- Project (V2) events (`added_to_project_v2`, `removed_from_project_v2`, `project_v2_item_status_changed`, `converted_from_draft`) are linked (qualifier `project`) to a `project` object, key its address, with its `number` and `title` at extraction, and get `automated` and, for a status change, `status_from` and `status_to`.
+- Links between items (`connected` and `disconnected`, sub-issue, parent-issue, blocking and blocked-by events, and duplicate marks) are linked to the other item (qualifiers `linked`, `sub_issue`, `parent`, `blocked_by`, `blocking`, `canonical` for the original of a duplicate, `duplicate` for a duplicate of the original), an extracted item or an `external_issue` object as for cross-references.
+- The closing of an issue is linked to the pull request whose merge closed it (`closer`), and to the original when the issue was closed as a duplicate (`duplicate_of`).
+- Issue type events are linked to an `issue_type` object, key its name at extraction (`issue_type`, and `previous_issue_type` for a change).
+- A change of a pull request's target branch gets `base_from` and `base_to`.
+
+An event whose project, issue type or other item GraphQL no longer gives (deleted, or no longer visible) stays without it, and the summary counts the events that GraphQL did not list (`enrichment.events_without_details`). A project, issue type or file object is timed at its first use, since items are mapped newest first. This costs about one GraphQL point per 100 such events, with up to 10 items per query.
+
+### Commands
+Bots such as Kubernetes' Prow act on commands written in descriptions, comments and reviews: lines that start with /word, such as `/lgtm` or `/assign @someone`. These lines, outside HTML comments, are kept as written (each cut at 100 characters) in the attribute `commands`, one per line. They are taken from each text as first written, so that a command added by a later edit is not shown at the time of the text: a text that was edited is looked up in GitHub's edit history (GraphQL's `userContentEdits`), whose oldest entry is the text at its creation. A text whose first version the history no longer holds gets no commands, and the summary counts them (`enrichment.first_versions_unavailable`). The text itself is not kept. Every description, and every comment and review edited after it was posted (its `updated_at` differs from its time), is looked up, 50 per GraphQL query.
+
+### Branches and diff of a pull request
+A pull request object gets, from the pull request listing, the branch it was opened from (`head_branch`), whether that branch is in a fork (`from_fork`, from the owner in the head's label, which stays when the fork is deleted) and its target branch (`base_branch`, at opening and after each change of the target). The branch names are values at extraction: GitHub renames them in the open pull requests when a branch is renamed. From GraphQL it gets its diff at extraction: `additions`, `deletions`, `changed_files`, and a `file` object for each changed file, key its path, linked from the pull request (object-to-object relation `changed`). GitHub lists at most 3,000 files of a pull request. This costs one request per 100 pull requests for the listing and about one GraphQL point per 300 changed files.
+
+### Releases
+The repository's published releases are read with the commits that each adds to the release published before it (the comparison of the two tags, `GET /repos/{owner}/{repo}/compare/{earlier}...{tag}`, page by page). The earliest release whose comparison lists a commit is the first release that contains it. A merged pull request whose merge commit is in a release gets a `released` event at that release's publication, linked to a `release` object (key its tag, qualifier `release`). A release published before the merge (its tag moved later) is passed over, and the first release lists no commits. This costs one request per 100 releases and one per 100 commits of each comparison.
 
 ### Commit objects
 The same commit can appear in several pull requests, for example when work moves to a new pull request. Such a commit is one object that is linked to every pull request in which it appears. A `referenced` event (a commit mentioned the issue) is linked (qualifier `commit`) to the commit that made the reference when that commit is one of the extracted commits.

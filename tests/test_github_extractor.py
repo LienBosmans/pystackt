@@ -87,13 +87,18 @@ def fake_profile(user_id, token):
     return PROFILES.get(user_id)   # None for the deleted account, as _get_user_data returns on a 404
 
 
-def extract(folder, issues=None, events=None, **options):
+def extract(folder, issues=None, events=None, heads=None, releases=(), enrich=lambda repo, batch: None, **options):
+    """An extraction of fake items. The step that adds what REST payloads lack (`_enrich_batch`) does nothing by default:
+    the fake payloads carry what it would add."""
     db = os.path.join(folder, "log.duckdb")
     issues = ISSUES if issues is None else issues
     events = events or (lambda item: [SimpleNamespace(raw_data=e) for e in item.timeline])
     with patch.object(extractor, "_connect_to_github_repo", lambda *args: None), \
          patch.object(extractor, "_get_issues", lambda repo, max_issues, only_closed=True, skipped=None: (issues, len(issues))), \
          patch.object(extractor, "_get_events", events), \
+         patch.object(extractor, "_get_pull_heads", lambda repo: heads or {}), \
+         patch.object(extractor, "_get_releases", lambda repo: list(releases)), \
+         patch.object(extractor, "_enrich_batch", enrich), \
          patch.object(mapper, "_get_user_data", fake_profile):
         summary = pystackt.get_github_log("offline", "owner", "repo", None, quack_db=db, **options)
     return db, summary
@@ -387,6 +392,22 @@ class ExtractorTest(unittest.TestCase):
             on t.id = o.object_type_id where t.description in ('issue', 'pull_request')""")}
         self.assertEqual(items, {"#1"})
 
+    def test_failed_addition_skips_its_item_only(self):
+        """When adding what REST payloads lack fails for a batch, it is added item by item, and an item for which it
+        still fails is skipped when it is mapped."""
+        calls = []
+
+        def enrich(repo, batch):
+            calls.append(sorted(data["number"] for data, _ in batch))
+            if any(data["number"] == 2 for data, _ in batch):
+                raise RuntimeError("GraphQL errors")
+        db, summary = extract(tempfile.mkdtemp(), issues=ISSUES[2:], enrich=enrich)
+        self.assertEqual(calls, [[1, 2], [2], [1]])
+        self.assertEqual(list(summary["skipped"]), [2])
+        items = {d for d, in rows(db, """select o.description from main.objects o join main.object_types t
+            on t.id = o.object_type_id where t.description in ('issue', 'pull_request')""")}
+        self.assertEqual(items, {"#1"})
+
     def test_failed_issue_leaves_no_trace(self):
         items = {d for d, in rows(self.db, """select o.description from main.objects o join main.object_types t
             on t.id = o.object_type_id where t.description in ('issue', 'pull_request')""")}
@@ -533,9 +554,8 @@ ACTIVITY = [   # deliberately not in time order
 
 
 def push_extract(**options):
-    with patch.object(extractor, "_get_pull_heads", lambda repo: HEADS), \
-         patch.object(extractor, "_get_repository_activity", lambda repo: [dict(r) for r in ACTIVITY]):
-        return extract(tempfile.mkdtemp(), issues=PUSH_ISSUES, **options)[0]
+    with patch.object(extractor, "_get_repository_activity", lambda repo: [dict(r) for r in ACTIVITY]):
+        return extract(tempfile.mkdtemp(), issues=PUSH_ISSUES, heads=HEADS, **options)[0]
 
 
 def event_rows(db, event_type):
@@ -613,8 +633,8 @@ class PushRecordsTest(unittest.TestCase):
     def test_push_records_are_off_by_default(self):
         def refuse(repo):
             raise AssertionError("activity requested although push_records is off")
-        with patch.object(extractor, "_get_pull_heads", refuse), patch.object(extractor, "_get_repository_activity", refuse):
-            db, _ = extract(tempfile.mkdtemp(), issues=PUSH_ISSUES)
+        with patch.object(extractor, "_get_repository_activity", refuse):
+            db, _ = extract(tempfile.mkdtemp(), issues=PUSH_ISSUES, heads=HEADS)
         self.assertEqual(event_rows(db, "pushed"), [])
 
 
@@ -975,3 +995,303 @@ class ReviewIdTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------- what the review list and GraphQL add ------------------------------------------------------------------------
+
+class CommandsTest(unittest.TestCase):
+    def test_command_lines(self):
+        text = ("/lgtm\r\nThanks!\n> /approve\n<!-- /hold\n/close -->\n /cc @x\n/usr/bin is a path\n/assign @alice @bob\n/LGTM\n"
+                + "/" + "x" * 150)
+        self.assertEqual(get_data._commands(text), ["/lgtm", "/assign @alice @bob", "/LGTM", "/" + "x" * 99])
+        self.assertEqual(get_data._commands(None), [])
+
+
+class FirstVersionTest(unittest.TestCase):
+    def test_commands_come_from_the_text_as_first_written(self):
+        item = {"number": 1, "node_id": "I1", "body": "/kind bug\n/lgtm"}
+        unedited = {"event": "commented", "node_id": "C1", "body": "/hold", "created_at": "t", "updated_at": "t"}
+        edited = {"event": "commented", "node_id": "C2", "body": "/approve", "created_at": "t", "updated_at": "u"}
+        lost = {"event": "commented", "node_id": "C3", "body": "/close", "created_at": "t", "updated_at": "u"}
+        reply = {"event": "reviewed", "node_id": "R1", "body": "", "submitted_at": "t"}   # from the review list: no text, no updated_at
+        review = {"event": "reviewed", "node_id": "R2", "body": "/lgtm", "submitted_at": "t", "updated_at": "t"}
+        answers = {"I1": {"lastEditedAt": "x", "includesCreatedEdit": True, "userContentEdits": {"nodes": [{"diff": "/kind bug"}]}},
+                   "C2": {"lastEditedAt": "u", "includesCreatedEdit": True, "userContentEdits": {"nodes": [{"diff": "no command"}]}},
+                   "C3": {"lastEditedAt": "u", "includesCreatedEdit": False, "userContentEdits": {"nodes": [{"diff": "/close"}]}}}
+        asked = []
+
+        def grouped(requester, parts, size, query):
+            asked.extend(parts)
+            for part in parts:
+                yield part, answers.get(part)
+        with patch.object(get_data, "_grouped", grouped):
+            get_data._set_commands(None, [(item, [unedited, edited, lost, reply, review])])
+        self.assertEqual(asked, ["I1", "C2", "C3"])
+        self.assertEqual(item["commands"], ["/kind bug"])    # /lgtm was added by an edit
+        self.assertEqual(unedited["commands"], ["/hold"])
+        self.assertEqual(review["commands"], ["/lgtm"])
+        self.assertNotIn("commands", edited)                 # added by an edit
+        self.assertNotIn("commands", lost)                   # the history does not hold the first version
+        self.assertNotIn("commands", reply)
+
+
+def graphql_item(number, kind="Issue", repo="owner/repo"):
+    return {"__typename": kind, "number": number, "url": f"https://github.com/{repo}/{'pull' if kind == 'PullRequest' else 'issues'}/{number}",
+            "createdAt": "2024-01-01T00:00:00Z", "title": f"t{number}", "state": "MERGED" if kind == "PullRequest" else "OPEN",
+            "closedAt": None, "repository": {"nameWithOwner": repo},
+            "author": {"__typename": "User", "login": "alice", "url": "https://github.com/alice", "databaseId": 1, "id": "U1"},
+            **({"mergedAt": "2024-01-02T00:00:00Z"} if kind == "PullRequest" else {})}
+
+
+class DetailsTest(unittest.TestCase):
+    REPO = "owner/repo"
+
+    def details(self, event, node, number=5):
+        return get_data._details(event, node, number, self.REPO)
+
+    def test_board_status(self):
+        node = {"project": {"number": 7, "title": "1.31 Enhancements Tracking", "url": "u"}, "wasAutomated": False,
+                "previousStatus": "", "status": "Tracked"}
+        self.assertEqual(self.details("project_v2_item_status_changed", node),
+                         {"automated": False, "project": {"number": 7, "title": "1.31 Enhancements Tracking", "url": "u"}, "status_to": "Tracked"})
+
+    def test_the_other_side_of_a_link(self):
+        got = self.details("connected", {"subject": graphql_item(5), "source": graphql_item(9, "PullRequest")})
+        self.assertEqual((got["qualifier"], got["target"]["number"], got["target"]["state"], got["target"]["pull_request"], got["target"]["user"]["id"]),
+                         ("linked", 9, "closed", {"merged_at": "2024-01-02T00:00:00Z"}, 1))
+        self.assertEqual(self.details("connected", {"subject": graphql_item(9, "PullRequest"), "source": graphql_item(5)})["target"]["number"], 9)
+
+    def test_a_duplicate_points_to_the_original_and_the_original_to_the_duplicate(self):
+        node = {"canonical": graphql_item(3), "duplicate": graphql_item(5)}
+        side = lambda d: (d["qualifier"], d["target"]["number"])
+        self.assertEqual(side(self.details("marked_as_duplicate", node, 5)), ("canonical", 3))
+        self.assertEqual(side(self.details("marked_as_duplicate", node, 3)), ("duplicate", 5))
+
+    def test_the_same_number_in_another_repository_is_another_item(self):
+        node = {"subject": graphql_item(5), "source": graphql_item(5, repo="other/repo")}
+        self.assertEqual(self.details("connected", node)["target"]["repository"], {"full_name": "other/repo"})
+
+    def test_closer_issue_types_and_branches(self):
+        self.assertEqual(self.details("closed", {"closer": graphql_item(9, "PullRequest"), "duplicateOf": None})["closer"]["number"], 9)
+        self.assertEqual(self.details("closed", {"closer": {"__typename": "Commit"}, "duplicateOf": None}), {})
+        self.assertEqual(self.details("issue_type_changed", {"issueType": {"name": "Bug"}, "prevIssueType": {"name": "Task"}}),
+                         {"issue_type": "Bug", "issue_type_from": "Task"})
+        self.assertEqual(self.details("automatic_base_change_succeeded", {"oldBase": "feat", "newBase": "main"}),
+                         {"base_from": "feat", "base_to": "main"})
+
+    def test_a_deleted_item_leaves_no_link(self):
+        self.assertEqual(self.details("sub_issue_added", {"subIssue": None}), {})
+
+    def test_events_are_matched_by_node_id_and_counted_when_missing(self):
+        raws = [{"event": "connected", "node_id": "CE1"}, {"event": "labeled", "node_id": "LE1"},
+                {"event": "sub_issue_added", "node_id": "SE1"}, {"event": "base_ref_changed", "node_id": "BE1"}]   # an issue has no target branch
+        queries = []
+
+        def grouped(requester, parts, size, query):
+            queries.append(query(parts))
+            for part in parts:
+                yield part, {"issueOrPullRequest": {"timelineItems": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                    {"__typename": "ConnectedEvent", "id": "CE1", "subject": graphql_item(5), "source": graphql_item(9, "PullRequest")}]}}}
+        get_data._reset_enrichment()
+        with patch.object(get_data, "_grouped", grouped):
+            get_data._set_details(None, "owner", "repo", [({"number": 5}, raws)])
+        self.assertIn("timelineItems(first: 2, itemTypes: [CONNECTED_EVENT, SUB_ISSUE_ADDED_EVENT])", queries[0])
+        self.assertIn("... on Issue {", queries[0])
+        self.assertEqual(raws[0]["details"]["target"]["number"], 9)
+        self.assertNotIn("details", raws[2])
+        self.assertEqual(dict(get_data._enrichment["events_without_details"]), {"sub_issue_added": 1})
+
+
+class GraphQLBatchTest(unittest.TestCase):
+    def requester(self, body):
+        return SimpleNamespace(graphql_url="g", requestJsonAndCheck=lambda *args, **kwargs: ({}, body))
+
+    def test_a_group_too_large_is_asked_in_halves(self):
+        sizes = []
+
+        def graphql(requester, query, variables, attempts=5, missing_ok=False):
+            parts = query.split()
+            sizes.append(len(parts))
+            if len(parts) > 2:
+                raise get_data._TooLarge("Resource limits for this query exceeded.")
+            return {f"p{i}": part for i, part in enumerate(parts)}
+        with patch.object(get_data, "_graphql", graphql):
+            got = list(get_data._grouped(None, list("abcde"), 4, lambda group: " ".join(group)))
+        self.assertEqual(got, [(x, x) for x in "abcde"])
+        self.assertEqual(sizes, [4, 2, 2, 1])
+
+    def test_objects_not_found_are_given_as_none(self):
+        body = {"data": {"p0": None, "p1": {"x": 1}}, "errors": [{"type": "NOT_FOUND", "path": ["p0"]}]}
+        self.assertEqual(get_data._graphql(self.requester(body), "q", {}, missing_ok=True), body["data"])
+
+    def test_resource_limits_raise_at_once(self):
+        body = {"data": {"p0": None}, "errors": [{"message": "Resource limits for this query exceeded."}]}
+        with self.assertRaises(get_data._TooLarge):
+            get_data._graphql(self.requester(body), "q", {}, missing_ok=True)
+
+
+class ReviewListTest(unittest.TestCase):
+    def test_reviews_only_the_list_has_are_added_in_time_order(self):
+        timeline = [SimpleNamespace(raw_data={"event": "reviewed", "id": 1, "state": "approved", "submitted_at": "2024-01-01T10:00:00Z"}),
+                    SimpleNamespace(raw_data={"event": "commented", "created_at": "2024-01-01T12:00:00Z"})]
+        listed = [{"id": 1, "state": "APPROVED", "submitted_at": "2024-01-01T10:00:00Z"},
+                  {"id": 2, "state": "COMMENTED", "submitted_at": "2024-01-01T11:00:00Z", "body": ""},
+                  {"id": 3, "state": "PENDING", "submitted_at": None},
+                  {"id": 4, "state": "DISMISSED", "submitted_at": "2024-01-01T13:00:00Z"}]
+        calls = []
+
+        def request(verb, url, parameters=None):
+            calls.append(url)
+            return {}, listed
+        issue = SimpleNamespace(_rawData={"number": 7, "pull_request": {"url": "x"}}, url="https://api.github.com/repos/o/r/issues/7",
+                                _requester=SimpleNamespace(requestJsonAndCheck=request))
+        got = [event.raw_data for event in get_data._with_review_list(issue, timeline)]
+        self.assertEqual([(e["event"], e.get("id"), e.get("state")) for e in got],
+                         [("reviewed", 1, "approved"), ("reviewed", 2, "commented"), ("commented", None, None), ("reviewed", 4, "dismissed")])
+        self.assertEqual(got[1]["completed_from"], "review_list")
+        self.assertEqual(calls, ["/repos/o/r/pulls/7/reviews"])
+
+    def test_an_issue_has_no_review_list(self):
+        issue = SimpleNamespace(_rawData={"number": 8}, url="u", _requester=None)
+        self.assertEqual(get_data._with_review_list(issue, []), [])
+
+
+class PullHeadsTest(unittest.TestCase):
+    def test_a_deleted_fork_is_still_a_fork(self):
+        pulls = [SimpleNamespace(_rawData={"number": 1, "head": {"ref": "patch", "repo": None, "label": "someone:patch"},
+                                           "base": {"ref": "main", "label": "owner:main"}, "created_at": "c", "closed_at": None}),
+                 SimpleNamespace(_rawData={"number": 2, "head": {"ref": "feat", "repo": {"full_name": "owner/repo"}, "label": "owner:feat"},
+                                           "base": {"ref": "develop", "label": "owner:develop"}, "created_at": "c", "closed_at": "d"})]
+        heads = get_data._get_pull_heads(SimpleNamespace(get_pulls=lambda **kwargs: pulls))
+        self.assertEqual((heads[1]["from_fork"], heads[1]["head_repo"], heads[1]["base_ref"]), (True, None, "main"))
+        self.assertEqual((heads[2]["from_fork"], heads[2]["head_ref"], heads[2]["base_ref"]), (False, "feat", "develop"))
+
+
+class ReleasesTest(unittest.TestCase):
+    def test_each_release_lists_what_it_adds_to_the_one_before(self):
+        root = "https://api.github.com/repos/o/r"
+        pages = {f"{root}/releases": [
+                     {"id": 3, "tag_name": "v1.1.0", "published_at": "2024-02-01T00:00:00Z", "draft": False, "html_url": "h3"},
+                     {"id": 9, "tag_name": "v2.0.0", "published_at": None, "draft": True},
+                     {"id": 1, "tag_name": "v1.0.0", "published_at": "2024-01-01T00:00:00Z", "draft": False, "html_url": "h1"},
+                     {"id": 4, "tag_name": "v1.0.1", "published_at": "2024-01-15T00:00:00Z", "draft": False, "html_url": "h4"}],
+                 f"{root}/compare/v1.0.0...v1.0.1": {"commits": [{"sha": "fix"}]},
+                 f"{root}/compare/v1.0.1...v1.1.0": None}   # refused: a tag deleted since
+
+        def request(verb, url, parameters=None):
+            if pages[url] is None:
+                raise GithubException(404, {"message": "Not Found"}, None)
+            return {}, pages[url]
+        get_data._reset_enrichment()
+        releases = get_data._get_releases(SimpleNamespace(url=root, _requester=SimpleNamespace(requestJsonAndCheck=request)))
+        self.assertEqual([(r["tag_name"], r["commits"]) for r in releases], [("v1.0.0", None), ("v1.0.1", ["fix"]), ("v1.1.0", None)])
+        self.assertEqual(get_data._enrichment["releases_without_commits"], ["v1.0.0", "v1.1.0"])
+
+
+def item_payload(number, repo="owner/repo", pull=False):
+    """An item that an event's details refer to, as get_data._rest_item gives it."""
+    return {"html_url": f"https://github.com/{repo}/{'pull' if pull else 'issues'}/{number}", "number": number, "title": f"t{number}",
+            "state": "open", "created_at": "2024-01-01T00:00:00Z", "closed_at": None, "repository": {"full_name": repo}, "user": ALICE,
+            **({"pull_request": {"merged_at": None}} if pull else {})}
+
+
+BOARD = {"number": 7, "title": "Board", "url": "https://github.com/orgs/o/projects/7"}
+ENRICHED_ISSUES = [
+    issue(22, "2024-06-05T00:00:00Z", [
+        {"event": "merged", "created_at": "2024-06-12T00:00:00Z", "actor": ALICE, "commit_id": "m22"},   # after v1.1.0 was published
+        {"event": "closed", "created_at": "2024-06-12T00:00:00Z", "actor": ALICE}], pull_request={"url": "p"},
+        diff={"additions": 1, "deletions": 0, "changed_files": 1, "files": ["src/a.js"]}),   # mapped first, opened last
+    issue(21, "2024-06-01T00:00:00Z", [
+        {"event": "commented", "created_at": "2024-06-02T00:00:00Z", "actor": BOB, "commands": ["/lgtm", "/assign @alice"],
+         "performed_via_github_app": {"slug": "some-app"}},
+        {"event": "added_to_project_v2", "created_at": "2024-06-02T00:00:01Z", "actor": ALICE, "details": {"automated": False, "project": BOARD}},
+        {"event": "base_ref_changed", "created_at": "2024-06-03T00:00:00Z", "actor": ALICE, "details": {"base_from": "develop", "base_to": "main"}},
+        {"event": "merged", "created_at": "2024-06-04T00:00:00Z", "actor": ALICE, "commit_id": "m21"},
+        {"event": "closed", "created_at": "2024-06-04T00:00:00Z", "actor": ALICE}],
+        pull_request={"url": "p"}, commands=["/kind bug"],
+        diff={"additions": 5, "deletions": 1, "changed_files": 2, "files": ["src/a.js", "CHANGELOG.md"]}),
+    issue(20, "2024-05-01T00:00:00Z", [
+        {"event": "added_to_project_v2", "created_at": "2024-05-02T00:00:00Z", "actor": ALICE, "details": {"automated": False, "project": BOARD}},
+        {"event": "project_v2_item_status_changed", "created_at": "2024-05-03T00:00:00Z", "actor": ALICE,
+         "details": {"automated": True, "project": BOARD, "status_to": "Done"}},
+        {"event": "issue_type_changed", "created_at": "2024-05-04T00:00:00Z", "actor": ALICE, "details": {"issue_type": "Bug", "issue_type_from": "Task"}},
+        {"event": "connected", "created_at": "2024-05-05T00:00:00Z", "actor": ALICE, "details": {"target": item_payload(21, pull=True), "qualifier": "linked"}},
+        {"event": "sub_issue_added", "created_at": "2024-05-06T00:00:00Z", "actor": ALICE,
+         "details": {"target": item_payload(5, "other/repo"), "qualifier": "sub_issue"}},
+        {"event": "closed", "created_at": "2024-06-04T00:00:01Z", "actor": ALICE, "details": {"closer": item_payload(21, pull=True)}}]),
+]
+ENRICHED_HEADS = {21: {"head_ref": "21-fix", "head_repo": "owner/repo", "base_ref": "main", "from_fork": False,
+                       "created_at": "2024-06-01T00:00:00Z", "closed_at": "2024-06-04T00:00:00Z"},
+                  22: {"head_ref": "patch", "head_repo": None, "base_ref": "main", "from_fork": True,
+                       "created_at": "2024-06-05T00:00:00Z", "closed_at": "2024-06-12T00:00:00Z"}}
+RELEASES = [{"id": 1, "tag_name": "v1.0.0", "published_at": "2024-05-01T00:00:00Z", "html_url": "r1", "commits": None},
+            {"id": 2, "tag_name": "v1.1.0", "published_at": "2024-06-10T00:00:00Z", "html_url": "r2", "commits": ["m21", "m22", "other"]}]
+
+
+class EnrichedExtractionTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.db, cls.summary = extract(tempfile.mkdtemp(), issues=ENRICHED_ISSUES, heads=ENRICHED_HEADS, releases=RELEASES)
+
+    def test_commands_and_apps(self):
+        (_, _, attributes, _), = event_rows(self.db, "commented")
+        self.assertEqual((attributes["commands"], attributes["via_app"]), ("/lgtm\n/assign @alice", "some-app"))
+        created = {d: a for d, _, a, _ in event_rows(self.db, "created")}
+        self.assertEqual(created["create #21"].get("commands"), "/kind bug")
+        self.assertNotIn("commands", created["create #20"])
+
+    def test_boards_and_issue_types(self):
+        added = event_rows(self.db, "added_to_project_v2")[0]
+        status, = event_rows(self.db, "project_v2_item_status_changed")
+        self.assertEqual((added[2]["automated"], status[2]["automated"], status[2]["status_to"]), ("false", "true", "Done"))
+        self.assertIn(("project", f"project:{BOARD['url']}"), status[3])
+        typed, = event_rows(self.db, "issue_type_changed")
+        self.assertIn(("issue_type", "issue_type:Bug"), typed[3])
+        self.assertIn(("previous_issue_type", "issue_type:Task"), typed[3])
+        titles = rows(self.db, """select v.attribute_value from main.object_attribute_values v join main.object_attributes a
+            on a.id = v.object_attribute_id join main.objects o on o.id = v.object_id where o.description like 'project:%' and a.description = 'title'""")
+        self.assertEqual(titles, [("Board",)])
+
+    def test_links_to_other_items(self):
+        self.assertIn(("linked", "#21"), event_rows(self.db, "connected")[0][3])
+        self.assertIn(("sub_issue", "external:other/repo#5"), event_rows(self.db, "sub_issue_added")[0][3])
+        closings = {d: links for d, _, _, links in event_rows(self.db, "closed")}
+        self.assertIn(("closer", "#21"), closings["closed (#20)"])
+
+    def test_branches_and_diff_of_a_pull_request(self):
+        values = rows(self.db, """select a.description, strftime(v.timestamp, '%Y-%m-%dT%H:%M:%SZ'), v.attribute_value
+            from main.object_attribute_values v join main.object_attributes a on a.id = v.object_attribute_id
+            join main.objects o on o.id = v.object_id where o.description = '#21' and a.description not in ('number', 'title', 'timeline_url')
+            order by a.description, v.timestamp""")
+        self.assertEqual(values, [("additions", "2024-06-01T00:00:00Z", "5"), ("base_branch", "2024-06-01T00:00:00Z", "develop"),
+                                  ("base_branch", "2024-06-03T00:00:00Z", "main"), ("changed_files", "2024-06-01T00:00:00Z", "2"),
+                                  ("deletions", "2024-06-01T00:00:00Z", "1"), ("from_fork", "2024-06-01T00:00:00Z", "false"),
+                                  ("head_branch", "2024-06-01T00:00:00Z", "21-fix")])
+        files = rows(self.db, """select t.description from main.object_to_object l join main.objects s on s.id = l.source_object_id
+            join main.objects t on t.id = l.target_object_id join main.relation_qualifiers q on q.id = l.qualifier_id
+            where s.description = '#21' and q.description = 'changed' order by t.description""")
+        self.assertEqual(files, [("file:CHANGELOG.md",), ("file:src/a.js",)])
+        base, = event_rows(self.db, "base_ref_changed")
+        self.assertEqual((base[2]["base_from"], base[2]["base_to"]), ("develop", "main"))
+
+    def test_objects_are_timed_at_their_first_use(self):
+        # items are mapped newest first: #22 changes src/a.js and #21 adds to the board before the older items do
+        times = dict(rows(self.db, f"""select o.description, strftime(min(v.timestamp), '%Y-%m-%dT%H:%M:%SZ') from main.objects o
+            join main.object_attribute_values v on v.object_id = o.id where o.description in ('project:{BOARD['url']}', 'file:src/a.js')
+            group by 1"""))
+        self.assertEqual(times, {f"project:{BOARD['url']}": "2024-05-02T00:00:00Z", "file:src/a.js": "2024-06-01T00:00:00Z"})
+
+    def test_a_merge_gets_its_first_release(self):
+        released = event_rows(self.db, "released")
+        self.assertEqual([(d, ts, sorted(links)) for d, ts, _, links in released],
+                         [("released (#21)", "2024-06-10T00:00:00Z", [("release", "release:v1.1.0"), ("timeline_event", "#21")])])
+        self.assertEqual(self.summary["releases"], {"released": 1, "published_before_the_merge": 1, "published": 2})
+
+    def test_ocel_export(self):
+        sqlite = os.path.join(os.path.dirname(self.db), "log.sqlite")
+        pystackt.export_to_ocel2(self.db, "main", "ocel2", sqlite)
+        with sqlite3.connect(sqlite) as lite:
+            types = {t for t, in lite.execute("select ocel_type from object_map_type")}
+            commands = lite.execute("select commands from event_commented").fetchall()
+        self.assertTrue({"project", "issue_type", "release", "file"} <= types)
+        self.assertEqual(commands, [("/lgtm\n/assign @alice",)])

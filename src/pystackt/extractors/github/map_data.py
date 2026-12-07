@@ -32,7 +32,23 @@ EXTENDED_EVENT_ATTRIBUTES = {
     'before_sha':   lambda d: d.get('before') if d.get('event') == 'pushed' else None,
     'after_sha':    lambda d: d.get('after') if d.get('event') == 'pushed' else None,
     'inferred_from': lambda d: d.get('inferred_from'),                                   # closed: `closed_at` when GitHub has no event for the closing
+    # commented, reviewed: the command lines (such as `/lgtm`) of the text as first written, one per line
+    'commands':     lambda d: '\n'.join(d['commands']) if d.get('commands') else None,
+    'via_app':      lambda d: _nested(d, 'performed_via_github_app', 'slug'),            # the GitHub App through which the event was made
+    # from GraphQL (see get_data._details): a board's status before and after, whether a project's automation made a
+    # board change, and a pull request's target branch before and after a change
+    'status_from':  lambda d: _nested(d, 'details', 'status_from'),
+    'status_to':    lambda d: _nested(d, 'details', 'status_to'),
+    'automated':    lambda d: _boolean(_nested(d, 'details', 'automated')),
+    'base_from':    lambda d: _nested(d, 'details', 'base_from'),
+    'base_to':      lambda d: _nested(d, 'details', 'base_to'),
 }
+
+
+def _boolean(value):
+    if value is None:
+        return None
+    return 'true' if value else 'false'
 
 EVENT_ATTRIBUTE_DATATYPES = {'author_association': 'varchar', **{name: 'varchar' for name in EXTENDED_EVENT_ATTRIBUTES}}
 
@@ -241,7 +257,9 @@ def _new_commit_attributes(issue_object:Object,commit_event_data:dict,object_att
 
 def _new_event_created(issue_data:dict,event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict) -> Event:
     '''Returns a new event of type `created` and adds it to the objects dictionary.
-    Next, calls function `new_issue_attributes` to create and store its attributes.'''
+    Next, calls function `new_issue_attributes` to create and store its attributes. Of the extended attributes it gets
+    only `commands` (from the description as first written) and `via_app`, which are known at the opening, since the
+    issue payload holds the item's current values.'''
 
     description = f"create #{issue_data.get('number')}"
     timestamp = issue_data.get('created_at')
@@ -251,6 +269,8 @@ def _new_event_created(issue_data:dict,event_types:dict,events:dict,event_attrib
     events[new_event.id] = new_event
 
     _new_event_attributes(new_event,issue_data,event_attributes,event_types,event_attribute_values)
+    for name in ('commands','via_app'):
+        _add_event_attribute(new_event,name,EXTENDED_EVENT_ATTRIBUTES[name](issue_data),event_types,event_attributes,event_attribute_values)
 
     return new_event
 
@@ -626,4 +646,159 @@ def _map_pushes(issue_object:Object,records:list,forced_events:list,pending_comm
         if record.get('after'):
             pending_commit_links[event.id] = (event,record['after'],'head',"branch head after the update")
         counts['pushed'] += 1
+    return counts
+
+
+# ---------- what GraphQL adds: projects, issue types, links between items, branches, diffs and releases -----------------
+
+def _get_object_named(type_name:str,key:str,attributes:list,timestamp,named:dict,object_types:dict,objects:dict,
+                      object_attributes:dict,object_attribute_values:dict) -> Object:
+    '''Returns the object of type `type_name` with `key`, one per key (`named`: (type, key) -> object), made on first use
+    with `attributes` ([(name, datatype, value)]) at `timestamp`. The type and its attributes are made on first use too.'''
+
+    existing = named.get((type_name,key))
+    if existing is not None:
+        return existing
+    object_type = object_types.get(type_name)
+    if object_type is None:
+        object_type = object_types[type_name] = ObjectType(type_name)
+    new_object = Object(object_type,f"{type_name}:{key}")
+    objects[new_object.id] = new_object
+    named[(type_name,key)] = new_object
+    for name,datatype,value in attributes:
+        _add_object_attribute(new_object,object_type,name,datatype,timestamp,value,object_attributes,object_attribute_values)
+    return new_object
+
+
+def _add_object_attribute(an_object:Object,object_type:ObjectType,name:str,datatype:str,timestamp,value,
+                          object_attributes:dict,object_attribute_values:dict) -> None:
+    '''Adds a value of attribute `name` to an object at `timestamp`, unless the value is None. The attribute is defined
+    on first use.'''
+    if value is None:
+        return
+    attribute = object_attributes.get(f"{object_type.description}:{name}")
+    if attribute is None:
+        attribute = object_attributes[f"{object_type.description}:{name}"] = ObjectAttribute(object_type,name,datatype)
+    row = ObjectAttributeValue(an_object,attribute,timestamp,value)
+    object_attribute_values[row.id] = row
+
+
+def _link_named(event:Event,an_object:Object,qualifier:str,description:str,relation_qualifiers:dict,event_to_object:dict) -> None:
+    _get_or_create_qualifier(qualifier,relation_qualifiers)
+    _link_event_to_object(event,an_object,qualifier,description,relation_qualifiers,event_to_object)
+
+
+def _map_details(event:Event,raw:dict,pending_targets:dict,named:dict,object_types:dict,objects:dict,object_attributes:dict,
+                 object_attribute_values:dict,relation_qualifiers:dict,event_to_object:dict) -> None:
+    '''Links an event to what its details (see get_data._details) refer to: the project of a board event (a `project`
+    object, key its address, with its number and title at extraction, qualifier `project`), the issue types of an issue
+    type event (an `issue_type` object, key its name at extraction, qualifiers `issue_type` and, for a change,
+    `previous_issue_type`), and the items of a link between items, a closing (`closer`, `duplicate_of`) or a duplicate
+    mark. Items may be mapped later, so they are linked after all items are mapped (`pending_targets`).'''
+
+    details = raw.get('details') or {}
+    tables = (named,object_types,objects,object_attributes,object_attribute_values)
+    project = details.get('project')
+    if project and project.get('url'):
+        project_object = _get_object_named('project',project['url'],[('number','integer',project.get('number')),
+                                           ('title','varchar',project.get('title')),('url','varchar',project['url'])],event.timestamp,*tables)
+        _link_named(event,project_object,'project',"GitHub project",relation_qualifiers,event_to_object)
+    for key,qualifier in (('issue_type','issue_type'),('issue_type_from','previous_issue_type')):
+        if details.get(key):
+            type_object = _get_object_named('issue_type',details[key],[('name','varchar',details[key])],event.timestamp,*tables)
+            _link_named(event,type_object,qualifier,qualifier.replace('_',' '),relation_qualifiers,event_to_object)
+    for key,qualifier in (('target',details.get('qualifier')),('closer','closer'),('duplicate_of','duplicate_of')):
+        if details.get(key) and qualifier:
+            pending_targets[(event.id,qualifier)] = (event,details[key],qualifier)
+
+
+def _link_target(event:Event,target:dict,qualifier:str,repository:str,issue_objects:dict,external_issues:dict,object_types:dict,
+                 objects:dict,object_attributes:dict,object_attribute_values:dict,users:dict,relation_qualifiers:dict,
+                 event_to_object:dict,object_to_object:dict,github_access_token:str) -> None:
+    '''Links an event to the item its details refer to (`target`, in the shape of a cross-reference's source): the
+    extracted item, or else an `external_issue` object.'''
+    target_object = issue_objects.get(target.get('number')) if (_source_repository(target) or '').lower() == repository.lower() else None
+    if target_object is None:
+        target_object = _get_object_external_issue(target,external_issues,object_types,objects,object_attributes,object_attribute_values,
+                                                   users,relation_qualifiers,object_to_object,github_access_token)
+    _link_named(event,target_object,qualifier,qualifier.replace('_',' '),relation_qualifiers,event_to_object)
+
+
+def _new_pull_request_attributes(issue_object:Object,issue_data:dict,head:dict,base_changes:list,named:dict,object_types:dict,
+                                 objects:dict,object_attributes:dict,object_attribute_values:dict,relation_qualifiers:dict,
+                                 object_to_object:dict) -> None:
+    '''Adds to a pull request object, at its opening: its head branch (`head_branch`), whether the head is in a fork
+    (`from_fork`), its target branch (`base_branch`) and its diff at extraction (`additions`, `deletions`,
+    `changed_files`, and a `file` object per changed file, key its path, linked from the pull request with qualifier
+    `changed`), and the target branch after each change (`base_changes`: (time, before, after) of its
+    `base_ref_changed` and `automatic_base_change_succeeded` events). The branch names are values at extraction, since
+    GitHub renames them in its pull requests when a branch is renamed. The target branch at opening is the earlier
+    branch of the first change, or else the one at extraction.'''
+
+    opened = issue_data.get('created_at')
+    pull_type = object_types[issue_object.object_type_description]
+    changes = [change for change in base_changes if change[1] and change[2]]
+    diff = issue_data.get('diff') or {}
+    values = [('head_branch','varchar',opened,head.get('head_ref')),('from_fork','varchar',opened,_boolean(head.get('from_fork'))),
+              ('base_branch','varchar',opened,changes[0][1] if changes else head.get('base_ref')),
+              *(('base_branch','varchar',when,after) for when,_,after in changes),
+              *((name,'integer',opened,diff.get(name)) for name in ('additions','deletions','changed_files'))]
+    for name,datatype,timestamp,value in values:
+        _add_object_attribute(issue_object,pull_type,name,datatype,timestamp,value,object_attributes,object_attribute_values)
+    if diff.get('files'):
+        _get_or_create_qualifier('changed',relation_qualifiers)
+    for path in diff.get('files') or []:
+        file_object = _get_object_named('file',path,[('path','varchar',path)],opened,named,object_types,objects,object_attributes,object_attribute_values)
+        _link_object_to_object(issue_object,file_object,opened,'changed',"file changed by the pull request",relation_qualifiers,object_to_object)
+
+
+def _time_at_first_use(named:dict,events:dict,event_to_object:dict,object_to_object:dict,object_attribute_values:dict,
+                       relation_qualifiers:dict) -> None:
+    """Times every object of `named` (projects, issue types, releases, files) at its first use: the earliest event that
+    links it, or for a file the earliest opening among the pull requests that changed it. Such an object is made when
+    the first item that uses it is mapped, and items are mapped newest first."""
+
+    ids = {an_object.id for an_object in named.values()}
+    first = {}
+    for link in event_to_object.values():
+        if link.object_id in ids:
+            when = events[link.event_id].timestamp
+            first[link.object_id] = min(first.get(link.object_id,when),when)
+    changed = relation_qualifiers.get('changed')
+    for relation in object_to_object.values():
+        if changed is not None and relation.qualifier_id == changed.id and relation.target_object_id in ids:
+            first[relation.target_object_id] = min(first.get(relation.target_object_id,relation.timestamp),relation.timestamp)
+    for row in object_attribute_values.values():
+        if row.object_id in first:
+            row.timestamp = first[row.object_id]
+
+
+def _map_releases(releases:list,merges:dict,named:dict,event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict,
+                  object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict,relation_qualifiers:dict,
+                  event_to_object:dict) -> dict:
+    '''Adds a `released` event for every merged pull request whose merge commit is in a release (see
+    get_data._get_releases), at the publication of the first release that contains it, linked to the pull request and
+    to a `release` object (key its tag, with its tag and address, qualifier `release`). `merges`: merge commit SHA ->
+    (pull request object, time of the merge). A release published before the merge (its tag moved later) is passed
+    over. Returns counts.'''
+
+    first = {}
+    for release in releases:
+        for sha in release['commits'] or []:
+            first.setdefault(sha,release)
+    _get_or_create_qualifier('release',relation_qualifiers)
+    counts = {'released':0,'published_before_the_merge':0}
+    for sha,(pull_object,merged_at) in merges.items():
+        release = first.get(sha)
+        if release is None:
+            continue
+        if _parse_time(release['published_at']) < _parse_time(merged_at):
+            counts['published_before_the_merge'] += 1
+            continue
+        event = _new_timeline_event(pull_object,{'event':'released','created_at':release['published_at']},event_types,events,event_attributes,event_attribute_values)
+        release_object = _get_object_named('release',release['tag_name'],[('tag','varchar',release['tag_name']),('url','varchar',release.get('html_url'))],
+                                           release['published_at'],named,object_types,objects,object_attributes,object_attribute_values)
+        _link_event_to_object(event,pull_object,'timeline_event','released',relation_qualifiers,event_to_object)
+        _link_event_to_object(event,release_object,'release',"first release that contains the merge",relation_qualifiers,event_to_object)
+        counts['released'] += 1
     return counts

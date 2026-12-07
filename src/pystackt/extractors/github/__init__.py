@@ -21,7 +21,11 @@ from pystackt.extractors.github.get_data import (  # uses the PyGithub Python li
     _reset_completion,
     _completion,
     _get_pull_heads,
-    _get_repository_activity
+    _get_repository_activity,
+    _enrich_batch,
+    _get_releases,
+    _reset_enrichment,
+    _enrichment
 )
 
 from pystackt.extractors.github.class_definitions import ( # defines custom classes to store data (corresponds to final tables)
@@ -52,7 +56,12 @@ from pystackt.extractors.github.map_data import (  # maps the data extracted via
     _while_open,
     _map_pushes,
     _parse_time,
-    _get_or_create_qualifier
+    _get_or_create_qualifier,
+    _map_details,
+    _link_target,
+    _new_pull_request_attributes,
+    _map_releases,
+    _time_at_first_use
 )
 
 from pystackt.extractors.github.output_data import (   # converts custom class objects to dataframes (polars)
@@ -90,6 +99,15 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     comparison of its base and head (see `_complete_commits`).
     GitHub has no `closed` event for a few closed items: such an item gets one at its closing time, without an actor and
     with the attribute `inferred_from` set to `closed_at` (see `_with_closing`).
+    A pull request also gets the reviews that only its review list has (see `_with_review_list`).
+
+    What REST payloads lack is added from GraphQL (see `_enrich_batch`): the details of some events (a board's project,
+    status and automation, the other item of links between items, the pull request that closed an issue, issue types,
+    a changed target branch), linked or kept as attributes (see `_map_details`), the commands (lines such as `/lgtm`) of
+    descriptions, comments and reviews as first written (attribute `commands`), and each pull request's diff at
+    extraction (see `_new_pull_request_attributes`, with its branches from the pull request listing). The GitHub App
+    through which an event was made is kept (`via_app`). A merged pull request gets a `released` event at the
+    publication of the first release that contains its merge commit (see `_get_releases` and `_map_releases`).
 
     `push_records` (default False) adds the updates of every pull request's branch from the repository's activity
     record (`GET /repos/{owner}/{repo}/activity`), with GitHub's time: `pushed` events with the branch heads before and
@@ -98,8 +116,9 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     repository itself (not forks): pull requests outside that coverage get no `pushed` events. Updates made while the
     pull request was closed are left out. It costs one request per 100 pull requests and one per 100 records of the list.
 
-    Returns a summary: the issues skipped because of an error (number -> message), the push record counts and the
-    completed timelines (`completed_timelines`).
+    Returns a summary: the issues skipped because of an error (number -> message), the push record counts, the
+    completed timelines (`completed_timelines`), the releases (`releases`) and the counts of what GraphQL and the review
+    list added (`enrichment`).
     """
 
     # Check if DuckDB database is available first. Don't connect to the database while the script is running!
@@ -122,6 +141,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     _initiate_global_id()
     _reset_profile_cache()
     _reset_completion()
+    _reset_enrichment()
 
     # Initiate dictionaries to store data
     object_types = _initiate_object_types()
@@ -135,6 +155,9 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     pending_commit_links = {}   # event id -> (event, sha, qualifier, description), linked to the commit object after the loop
     external_issues = {}        # url -> external_issue object
     pending_references = {}     # event id -> (event, referenced item's object, source payload), resolved after the loop
+    pending_targets = {}        # (event id, qualifier) -> (event, item payload, qualifier), the items that event details refer to
+    named = {}                  # (type, key) -> project, issue_type, release or file object
+    merges = {}                 # merge commit SHA -> (pull request object, time of the merge), for the releases
 
     event_types = {}
     events = {}
@@ -150,11 +173,12 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     print(f"Start extraction of object-centric event data from {max_issues if max_issues is not None else "all"} issues of repository {repo_owner}/{repo_name} using GitHub REST API via PyGitHub library.")
     print("Status updates will be displayed every 1% progress and every 5 minutes. While you wait, you can read about GitHub API rate limits here: https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api")
 
-    # the branch updates of pull requests, from the repository activity list
+    # the branches of pull requests, the releases, and the updates of branches from the repository activity list
+    heads = _get_pull_heads(repo)
+    releases = _get_releases(repo)
     pushes = {}
     summary = {'skipped':{}}
     if push_records:
-        heads = _get_pull_heads(repo)
         activity = _get_repository_activity(repo)
         pushes = _assign_pushes(heads,activity,f"{repo_owner}/{repo_name}")
         summary['push_records'] = {'activity_records':len(activity),
@@ -172,13 +196,13 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     growing_tables = [objects,object_attribute_values,existing_users,event_types,events,event_attributes,
                       event_attribute_values,event_to_object,object_to_object,event_to_object_attribute_value,
                       object_types,object_attributes,relation_qualifiers,issue_objects,external_issues,pending_references,
-                      pending_commit_links,existing_commits]
+                      pending_commit_links,existing_commits,pending_targets,named,merges]
 
     print_counter = 0
     perc_done = 0
     seconds_done = 0
     start_time = time.time()
-    for issue,issue_data,timeline in _issues_with_timelines(issues):
+    for issue,issue_data,timeline in _issues_with_timelines(issues,repo):
         issue_number = issue_data.get('number')
         table_sizes = [len(table) for table in growing_tables]
 
@@ -202,7 +226,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
             # link "user" object to "issue" object
             link_user_to_issue = _link_object_to_object(issue_object,user_object,created_event.timestamp,'created',"created by",relation_qualifiers,object_to_object)
 
-            renames,forced_events,state_changes = [],[],[]
+            renames,forced_events,state_changes,base_changes = [],[],[],[]
             # the state each dismissed review was submitted with (its `reviewed` event shows `dismissed` instead)
             submitted_states = {_nested(event.raw_data,'dismissed_review','review_id'):_nested(event.raw_data,'dismissed_review','state')
                                 for event in timeline if _nested(event.raw_data,'dismissed_review','state')}
@@ -227,6 +251,14 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                         state_changes.append((_parse_time(new_event.timestamp),new_event.event_type_description))
                     if new_event.event_type_description == 'referenced' and timeline_event_data.get('commit_id'):
                         pending_commit_links[new_event.id] = (new_event,timeline_event_data['commit_id'],'commit',"commit that made the reference")
+                    if new_event.event_type_description == 'merged' and timeline_event_data.get('commit_id'):
+                        merges[timeline_event_data['commit_id']] = (issue_object,new_event.timestamp)
+                    if timeline_event_data.get('details'):
+                        _map_details(new_event,timeline_event_data,pending_targets,named,object_types,objects,object_attributes,
+                                     object_attribute_values,relation_qualifiers,event_to_object)
+                        if new_event.event_type_description in ('base_ref_changed','automatic_base_change_succeeded'):
+                            base_changes.append((new_event.timestamp,timeline_event_data['details'].get('base_from'),
+                                                 timeline_event_data['details'].get('base_to')))
 
                     source = _nested(timeline_event_data,'source','issue')
                     if new_event.event_type_description == "cross-referenced" and source:
@@ -272,6 +304,9 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
         
             if renames:
                 _apply_title_history(issue_object,renames,object_attributes,object_attribute_values)
+            if issue_object.object_type_description == 'pull_request':
+                _new_pull_request_attributes(issue_object,issue_data,heads.get(issue_number) or {},base_changes,named,object_types,
+                                             objects,object_attributes,object_attribute_values,relation_qualifiers,object_to_object)
             records = _while_open(pushes.get(issue_number,[]),state_changes)
             if records:
                 counts = _map_pushes(issue_object,records,forced_events,pending_commit_links,existing_users,event_types,
@@ -344,6 +379,18 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                                                        object_to_object,GITHUB_ACCESS_TOKEN)
         _link_cross_reference(new_event,issue_object,source_object,relation_qualifiers,event_to_object,object_to_object)
 
+    # the items that event details refer to: the extracted item, or an external_issue object
+    for new_event,target,qualifier in pending_targets.values():
+        _link_target(new_event,target,qualifier,f"{repo_owner}/{repo_name}",issue_objects,external_issues,object_types,objects,
+                     object_attributes,object_attribute_values,existing_users,relation_qualifiers,event_to_object,object_to_object,
+                     GITHUB_ACCESS_TOKEN)
+
+    # merged pull requests get the first release that contains their merge commit
+    summary['releases'] = dict(_map_releases(releases,merges,named,event_types,events,event_attributes,event_attribute_values,
+                                             object_types,objects,object_attributes,object_attribute_values,relation_qualifiers,
+                                             event_to_object),published=len(releases))
+    _time_at_first_use(named,events,event_to_object,object_to_object,object_attribute_values,relation_qualifiers)
+
     # `referenced` events get the commit that made the reference, and `pushed` events the commit at the branch head.
     # Linked only when that commit is one of the extracted commits (of any item, hence after the loop).
     for new_event,sha,qualifier,description in pending_commit_links.values():
@@ -379,6 +426,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     summary['completed_timelines'] = dict(_completion,items_completed=sorted(_completion['items_completed']),
                                           events_added=dict(_completion['events_added']),
                                           types_unavailable=sorted(_completion['types_unavailable']))
+    summary['enrichment'] = dict(_enrichment,events_with_details=dict(_enrichment['events_with_details']),
+                                 events_without_details=dict(_enrichment['events_without_details']))
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Completed timelines: {summary['completed_timelines']['items_completed']}, "
           f"events added: {summary['completed_timelines']['events_added']}")
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    All done!")
@@ -427,10 +476,12 @@ def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_a
 LOOKAHEAD = 100
 
 
-def _issues_with_timelines(issues,lookahead:int=LOOKAHEAD):
+def _issues_with_timelines(issues,repo,lookahead:int=LOOKAHEAD):
     """Yields `(issue, issue_data, timeline)` in listing order. The timelines of the next `lookahead` items are
-    fetched first, one request at a time, and their accounts are registered for a batch lookup of their profiles
-    (see `_get_user_data`). Mapping, and therefore every id, follows the listing order."""
+    fetched first, one request at a time, what their REST payloads lack is added (see `_enrich_batch`), and their
+    accounts are registered for a batch lookup of their profiles (see `_get_user_data`). Mapping, and therefore every
+    id, follows the listing order. If adding fails for the batch, it is added item by item, and an item for which it
+    still fails gets the error as its timeline's, so that the item is skipped when it is mapped."""
 
     iterator = iter(issues)
     while True:
@@ -439,6 +490,15 @@ def _issues_with_timelines(issues,lookahead:int=LOOKAHEAD):
             return
         batch_data = [_get_issue_data(issue) for issue in batch]
         timelines = [_fetch_timeline(_get_events,issue) for issue in batch]
+        fetched = [(issue_data,timeline) for issue_data,timeline in zip(batch_data,timelines) if timeline.error is None]
+        try:
+            _enrich_batch(repo,[(issue_data,[event.raw_data for event in timeline.received()]) for issue_data,timeline in fetched])
+        except Exception:
+            for issue_data,timeline in fetched:
+                try:
+                    _enrich_batch(repo,[(issue_data,[event.raw_data for event in timeline.received()])])
+                except Exception as e:   # raised when the item is mapped, which skips it
+                    timeline.error = e
         for issue_data,timeline in zip(batch_data,timelines):   # an error of the fetch is raised when the item is mapped
             _register_accounts(issue_data,timeline.received())
         yield from zip(batch,batch_data,timelines)

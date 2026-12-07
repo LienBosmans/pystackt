@@ -2,10 +2,11 @@ import base64
 from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache
+import json
 import re
 import time
 from types import SimpleNamespace
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from github import Github
 from github import Auth
@@ -164,14 +165,19 @@ def _with_unlisted(repo,listing,everything:bool,only_closed:bool,skipped:dict):
             yield issue
 
 def _get_pull_heads(repo) -> dict:
-    """Pull request number -> head branch, head repository, opening and closing time, from the pull request listing
-    (one request per 100 pull requests, since the listing payload is read instead of one request per pull request)."""
+    """Pull request number -> head branch, head repository, target branch, whether the head is in a fork, opening and
+    closing time, from the pull request listing (one request per 100 pull requests, since the listing payload is read
+    instead of one request per pull request). The head repository is missing when the fork was deleted, while the head's
+    label (`owner:branch`) stays, so a fork is told by the label's owner, which differs from the target's."""
 
     heads = {}
     for pull in repo.get_pulls(state="all",sort="created",direction="asc"):
         data = _get_issue_data(pull)
-        head = data.get("head") or {}
+        head,base = data.get("head") or {},data.get("base") or {}
+        owner = lambda side: (side.get("label") or "").partition(":")[0] or None
         heads[data["number"]] = {"head_ref":head.get("ref"),"head_repo":(head.get("repo") or {}).get("full_name"),
+                                 "base_ref":base.get("ref"),
+                                 "from_fork":owner(head) != owner(base) if owner(head) and owner(base) else None,
                                  "created_at":data.get("created_at"),"closed_at":data.get("closed_at")}
     return heads
 
@@ -216,15 +222,40 @@ def _get_issue_data(issue) -> dict:
 
 def _get_events(issue) -> list:
     '''The item's timeline: GitHub's REST timeline, completed through GraphQL when it may have reached GitHub's limit
-    on listed issue events (see `_complete_timeline`) and from the comparison of base and head when it lists 250 commits
-    (see `_complete_commits`), and with a closing that GitHub lacks (see `_with_closing`).'''
+    on listed issue events (see `_complete_timeline`), from the comparison of base and head when it lists 250 commits
+    (see `_complete_commits`) and from the review list (see `_with_review_list`), and with a closing that GitHub lacks
+    (see `_with_closing`).'''
 
     events = list(_one_event_per_comment(issue.get_timeline()))
     if sum(event.raw_data.get('event') not in LISTED_IN_FULL for event in events) >= COMPLETE_FROM:
         events = _complete_timeline(issue,events)
     if sum(event.raw_data.get('event') == 'committed' for event in events) >= COMMITS_LISTED:
         events = _complete_commits(issue,events)
-    return _with_closing(_get_issue_data(issue),events)
+    return _with_closing(_get_issue_data(issue),_with_review_list(issue,events))
+
+
+def _with_review_list(issue,events:list) -> list:
+    '''Adds to a pull request's timeline the reviews of GitHub's review list (`GET /repos/{owner}/{repo}/pulls/{n}/reviews`,
+    page by page, one request per 100 reviews) that the timeline leaves out, mostly reviews that consist only of replies
+    in review threads. They are given in the timeline's form (the state in lower case), placed by time and marked
+    `completed_from` ('review_list') in their payload. Pending reviews, which only their author sees, are passed over.
+    `_enrichment['reviews_added']` gives their number per pull request.'''
+
+    data = _get_issue_data(issue)
+    if not data.get('pull_request'):
+        return events
+    owner,name = urlparse(issue.url).path.split('/')[2:4]
+    listed = {event.raw_data.get('id') for event in events if event.raw_data.get('event') == 'reviewed'}
+    added,url,parameters = [],f"/repos/{owner}/{name}/pulls/{data['number']}/reviews",{"per_page":100}
+    while url:
+        headers,page = issue._requester.requestJsonAndCheck("GET",url,parameters=parameters)
+        added += [dict(review,event='reviewed',state=review['state'].lower(),completed_from='review_list') for review in page or []
+                  if review.get('id') not in listed and review.get('submitted_at') and review.get('state') not in (None,'PENDING')]
+        url,parameters = _next_page(headers),None
+    if not added:
+        return events
+    _enrichment['reviews_added'][data['number']] = len(added)
+    return _insert_by_time(events,added)
 
 
 def _with_closing(issue_data:dict,events:list) -> list:
@@ -375,13 +406,13 @@ def _insert_by_time(events:list,added:list) -> list:
     REST event that is later. REST events keep their order. A `committed` event (timed by git) does not move the
     point of insertion.'''
 
-    pending = sorted(added,key=lambda e: e['created_at'])
+    pending = sorted(added,key=_event_time)
     merged,j = [],0
     for event in events:
         raw = event.raw_data
-        when = raw.get('submitted_at') if raw.get('event') == 'reviewed' else raw.get('created_at')
+        when = _event_time(raw)
         if when is not None and raw.get('event') != 'committed':
-            while j < len(pending) and pending[j]['created_at'] < when:
+            while j < len(pending) and _event_time(pending[j]) < when:
                 merged.append(SimpleNamespace(raw_data=pending[j]))
                 j += 1
         merged.append(event)
@@ -389,22 +420,31 @@ def _insert_by_time(events:list,added:list) -> list:
     return merged
 
 
+def _event_time(raw:dict):
+    return raw.get('submitted_at') if raw.get('event') == 'reviewed' else raw.get('created_at')
+
+
 def _actor_and_time(event:dict) -> tuple:
     actor = event.get('actor') or {}
     return (event.get('event'),event.get('created_at'),*(actor.get(key) for key in ('id','login','html_url','type','node_id')))
 
 
+def _rest_account(account):
+    '''A GraphQL account (selected with `_ACCOUNT`) in the shape of REST's account summary, or None.'''
+    if not account:
+        return None
+    login = account.get('login')
+    if account.get('__typename') == 'Bot' and login and not login.endswith('[bot]'):
+        login += '[bot]'   # REST's login of a GitHub App
+    return {'id':account.get('databaseId'),'login':login,'html_url':account.get('url'),
+            'type':account.get('__typename'),'node_id':account.get('id')}
+
+
 def _from_graphql(graphql_type:str,node:dict) -> dict:
-    '''A GraphQL event of a FROM_GRAPHQL type in the shape of a REST timeline event.'''
-    account,actor = node.get('actor'),None   # REST, like GraphQL, gives these events of a deleted account no actor
-    if account:
-        login = account.get('login')
-        if account.get('__typename') == 'Bot' and login and not login.endswith('[bot]'):
-            login += '[bot]'   # REST's login of a GitHub App
-        actor = {'id':account.get('databaseId'),'login':login,'html_url':account.get('url'),
-                 'type':account.get('__typename'),'node_id':account.get('id')}
-    return {'event':FROM_GRAPHQL[graphql_type],'node_id':node['id'],'created_at':node['createdAt'],'actor':actor,
-            'completed_from':'graphql'}
+    '''A GraphQL event of a FROM_GRAPHQL type in the shape of a REST timeline event. REST, like GraphQL, gives these
+    events of a deleted account no actor.'''
+    return {'event':FROM_GRAPHQL[graphql_type],'node_id':node['id'],'created_at':node['createdAt'],
+            'actor':_rest_account(node.get('actor')),'completed_from':'graphql'}
 
 
 def _issue_event(requester,owner:str,name:str,node_id:str):
@@ -510,6 +550,10 @@ def _types_of(requester,kind:str) -> list:
     return _timeline_types[kind]
 
 
+class _TooLarge(Exception):
+    '''GraphQL refused a query that exceeds its resource limits.'''
+
+
 class _InsufficientScopes(Exception):
     '''GraphQL refused fields because the token lacks a scope: `lines` holds the line of each refused field in the
     query (None where GraphQL gave no location).'''
@@ -518,12 +562,14 @@ class _InsufficientScopes(Exception):
         super().__init__(f"token lacks a scope, fields on lines {self.lines}: {errors[0].get('message')}")
 
 
-def _graphql(requester,query:str,variables:dict,attempts:int=5) -> dict:
+def _graphql(requester,query:str,variables:dict,attempts:int=5,missing_ok:bool=False) -> dict:
     '''Runs a GraphQL query. GraphQL reports a used-up rate limit with status 200, which PyGithub's GithubRetry does not
     see, so the waits GitHub asks for are made here (see `_rate_limit_wait`) and do not count as attempts. The query also
     waits for the reset when fewer than 100 points remain. Server errors and lost connections are repeated by the
     client's GithubRetry (see RETRY_BACKOFF). An answer with errors but no data, such as GraphQL's report of a query
-    stopped after 10 s, is repeated after 10 s, 30 s, 90 s and 270 s.'''
+    stopped after 10 s, is repeated after 10 s, 30 s, 90 s and 270 s. With `missing_ok`, an answer whose only errors
+    are objects that GraphQL cannot find (deleted since they were listed, given as null) is returned. A query that
+    exceeds GraphQL's resource limits raises `_TooLarge` at once, so that the caller can ask for less.'''
 
     failures = waits = 0
     while True:
@@ -544,6 +590,10 @@ def _graphql(requester,query:str,variables:dict,attempts:int=5) -> dict:
         scopes = [e for e in errors if e.get('type') == 'INSUFFICIENT_SCOPES']
         if scopes:
             raise _InsufficientScopes(scopes)
+        if any(e.get('type') == 'RESOURCE_LIMITS_EXCEEDED' or (e.get('message') or '').startswith('Resource limits') for e in errors):
+            raise _TooLarge(errors[0].get('message'))
+        if missing_ok and body.get('data') and all(e.get('type') == 'NOT_FOUND' for e in errors):
+            errors = []
         if errors or not body.get('data'):
             # a query that GraphQL rejects (an error with a code, such as a field it does not know) fails again
             if failures == attempts - 1 or any((e.get('extensions') or {}).get('code') for e in errors):
@@ -628,8 +678,10 @@ def _register_accounts(issue_data:dict,timeline) -> None:
 
     candidates = [issue_data.get(key) for key in _ISSUE_ACCOUNT_KEYS]
     candidates += [event.raw_data.get(key) for event in timeline for key in _EVENT_ACCOUNT_KEYS]
-    # author of the item that made a cross-reference (becomes a user object)
+    # authors of the item that made a cross-reference and of the items that event details refer to (user objects)
     candidates += [((event.raw_data.get('source') or {}).get('issue') or {}).get('user') for event in timeline]
+    candidates += [(details.get(key) or {}).get('user') for event in timeline for details in [event.raw_data.get('details') or {}]
+                   for key in ('target','closer','duplicate_of')]
     for account in candidates:
         if (isinstance(account, dict) and account.get('id') is not None and account.get('node_id')
                 and account['id'] not in _looked_up):
@@ -682,3 +734,363 @@ def _get_user_data(user_id,github_access_token:str):
         return None
 
     return user_data
+
+
+# ---------- what REST payloads lack, added per batch of items ----------------------------------------------------------
+# `_enrich_batch` adds to the payloads of a batch of fetched items, in place: the details of some timeline events, the
+# commands in descriptions, comments and reviews as they were first written, and the diff of each pull request. It sends
+# GraphQL queries, which count against GraphQL's own rate limit, not REST's.
+
+_enrichment = {}   # counts of what was added, see `_reset_enrichment`
+
+
+def _reset_enrichment() -> None:
+    '''Forgets the counts of a previous extraction in the same Python process.'''
+    _enrichment.clear()
+    _enrichment.update(reviews_added={},events_with_details=Counter(),events_without_details=Counter(),
+                       texts_edited=0,first_versions_unavailable=0,pull_requests_with_diff=0,files_capped={},
+                       releases_without_commits=[])
+
+
+_reset_enrichment()
+
+
+def _enrich_batch(repo,batch:list) -> None:
+    '''Adds to the payloads of a batch of fetched items (`[(item payload, its timeline's payloads)]`), in place, what
+    GitHub's REST payloads lack: the details of some timeline events (`_set_details`), the commands in descriptions,
+    comments and reviews as they were first written (`_set_commands`) and the diff of each pull request (`_set_diffs`).'''
+
+    if not batch:
+        return
+    requester = repo._requester
+    owner,name = urlparse(repo.url).path.split('/')[2:4]
+    _set_details(requester,owner,name,batch)
+    _set_commands(requester,batch)
+    _set_diffs(requester,owner,name,[data for data,_ in batch if data.get('pull_request')])
+
+
+def _grouped(requester,parts:list,size:int,query):
+    '''Yields (part, answer) for every part. `query(group)` gives the text of one GraphQL query for a group of at most
+    `size` parts, which asks for each part under the alias `p<i>`, i its place in the group. A group that exceeds
+    GraphQL's resource limits is asked in halves. A part that GraphQL cannot find gets None.'''
+
+    groups = [parts[i:i + size] for i in range(0,len(parts),size)]
+    while groups:
+        group = groups.pop(0)
+        try:
+            data = _graphql(requester,query(group),{},missing_ok=True)
+        except _TooLarge:
+            if len(group) == 1:
+                raise
+            groups[:0] = [group[:len(group) // 2],group[len(group) // 2:]]
+            continue
+        for i,part in enumerate(group):
+            yield part,data.get(f'p{i}')
+
+
+def _item_fields(*kinds) -> str:
+    '''A GraphQL selection of an issue or pull request that an event refers to, for the GraphQL types `kinds`.'''
+    fields = f'number url createdAt title state closedAt repository {{ nameWithOwner }} author {{ {_ACCOUNT} }}'
+    return '__typename ' + ' '.join(f'... on {kind} {{ {fields}{" mergedAt" if kind == "PullRequest" else ""} }}' for kind in kinds)
+
+
+_ANY_ITEM,_ISSUE,_PULL = _item_fields('Issue','PullRequest'),_item_fields('Issue'),_item_fields('PullRequest')
+_PROJECT = 'project { number title url } wasAutomated'
+_LINKED = f'subject {{ {_ANY_ITEM} }} source {{ {_ANY_ITEM} }}'
+_DUPLICATE = f'canonical {{ {_ANY_ITEM} }} duplicate {{ {_ANY_ITEM} }}'
+# Timeline events whose REST form lacks what they refer to: REST event -> (GraphQL type, the fields asked for)
+DETAILED_EVENTS = {
+    'project_v2_item_status_changed': ('ProjectV2ItemStatusChangedEvent',f'{_PROJECT} previousStatus status'),
+    'added_to_project_v2': ('AddedToProjectV2Event',_PROJECT),
+    'removed_from_project_v2': ('RemovedFromProjectV2Event',_PROJECT),
+    'converted_from_draft': ('ConvertedFromDraftEvent',_PROJECT),
+    'connected': ('ConnectedEvent',_LINKED),
+    'disconnected': ('DisconnectedEvent',_LINKED),
+    'sub_issue_added': ('SubIssueAddedEvent',f'subIssue {{ {_ISSUE} }}'),
+    'sub_issue_removed': ('SubIssueRemovedEvent',f'subIssue {{ {_ISSUE} }}'),
+    'parent_issue_added': ('ParentIssueAddedEvent',f'parent {{ {_ISSUE} }}'),
+    'parent_issue_removed': ('ParentIssueRemovedEvent',f'parent {{ {_ISSUE} }}'),
+    'blocked_by_added': ('BlockedByAddedEvent',f'blockingIssue {{ {_ISSUE} }}'),
+    'blocked_by_removed': ('BlockedByRemovedEvent',f'blockingIssue {{ {_ISSUE} }}'),
+    'blocking_added': ('BlockingAddedEvent',f'blockedIssue {{ {_ISSUE} }}'),
+    'blocking_removed': ('BlockingRemovedEvent',f'blockedIssue {{ {_ISSUE} }}'),
+    'marked_as_duplicate': ('MarkedAsDuplicateEvent',_DUPLICATE),
+    'unmarked_as_duplicate': ('UnmarkedAsDuplicateEvent',_DUPLICATE),
+    'issue_type_added': ('IssueTypeAddedEvent','issueType { name }'),
+    'issue_type_removed': ('IssueTypeRemovedEvent','issueType { name }'),
+    'issue_type_changed': ('IssueTypeChangedEvent','issueType { name } prevIssueType { name }'),
+    'closed': ('ClosedEvent',f'closer {{ {_PULL} }} duplicateOf {{ {_ANY_ITEM} }}'),
+    'base_ref_changed': ('BaseRefChangedEvent','previousRefName currentRefName'),
+    'automatic_base_change_succeeded': ('AutomaticBaseChangeSucceededEvent','oldBase newBase'),
+}
+_ISSUE_ONLY = ('closed',)   # a pull request's closing has no closer: it is closed by its merge or by hand
+_PULL_REQUEST_ONLY = ('base_ref_changed','automatic_base_change_succeeded')
+# The item that an event refers to: REST event -> (GraphQL field, qualifier of the link)
+TARGETS = {'sub_issue_added':('subIssue','sub_issue'),'sub_issue_removed':('subIssue','sub_issue'),
+           'parent_issue_added':('parent','parent'),'parent_issue_removed':('parent','parent'),
+           'blocked_by_added':('blockingIssue','blocked_by'),'blocked_by_removed':('blockingIssue','blocked_by'),
+           'blocking_added':('blockedIssue','blocking'),'blocking_removed':('blockedIssue','blocking')}
+DETAIL_BATCH = 10   # items per query
+
+
+def _enum_name(graphql_type:str) -> str:
+    return re.sub(r'(?<=[a-z0-9])(?=[A-Z])','_',graphql_type).upper()
+
+
+def _detailed(kind:str,raw:dict) -> bool:
+    '''Whether GraphQL has details for this timeline payload of an item of GraphQL type `kind`.'''
+    event = raw.get('event')
+    return (event in DETAILED_EVENTS and bool(raw.get('node_id')) and not (kind == 'PullRequest' and event in _ISSUE_ONLY)
+            and not (kind == 'Issue' and event in _PULL_REQUEST_ONLY))
+
+
+def _set_details(requester,owner:str,name:str,batch:list) -> None:
+    '''Sets `details` (see `_details`) on the timeline payloads of DETAILED_EVENTS, from GraphQL's timeline of each item
+    filtered by these types and matched by node id, for up to DETAIL_BATCH items per query. Each item asks for as many
+    events as REST lists (GraphQL counts points by the number asked for), and for more page by page.
+    `_enrichment['events_without_details']` counts the events that GraphQL did not give.'''
+
+    wanted = []
+    for data,raws in batch:
+        kind = 'PullRequest' if data.get('pull_request') else 'Issue'
+        listed = [raw for raw in raws if _detailed(kind,raw)]
+        if listed:
+            wanted.append((data['number'],kind,sorted({DETAILED_EVENTS[raw['event']][0] for raw in listed}),min(100,len(listed)),None))
+
+    def query(group):
+        parts = []
+        for i,(number,kind,types,first,cursor) in enumerate(group):
+            after = f', after: {json.dumps(cursor)}' if cursor else ''
+            fragments = ' '.join(f'... on {t} {{ id {fields} }}' for t,fields in DETAILED_EVENTS.values() if t in types)
+            parts.append(f'p{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ issueOrPullRequest(number: {number}) {{ '
+                         f'... on {kind} {{ timelineItems(first: {first}{after}, itemTypes: [{", ".join(map(_enum_name,types))}]) {{ '
+                         f'pageInfo {{ hasNextPage endCursor }} nodes {{ __typename {fragments} }} }} }} }} }}')
+        return 'query { rateLimit { remaining resetAt } ' + ' '.join(parts) + ' }'
+
+    nodes = {}
+    while wanted:
+        later = []
+        for (number,kind,types,_,_),answer in _grouped(requester,wanted,DETAIL_BATCH,query):
+            connection = ((answer or {}).get('issueOrPullRequest') or {}).get('timelineItems') or {}
+            nodes.update((node['id'],node) for node in connection.get('nodes') or [] if node and node.get('id'))
+            if (connection.get('pageInfo') or {}).get('hasNextPage'):
+                later.append((number,kind,types,100,connection['pageInfo']['endCursor']))
+        wanted = later
+    for data,raws in batch:
+        kind = 'PullRequest' if data.get('pull_request') else 'Issue'
+        for raw in raws:
+            if not _detailed(kind,raw):
+                continue
+            node = nodes.get(raw['node_id'])
+            if node is None:
+                _enrichment['events_without_details'][raw['event']] += 1
+                continue
+            raw['details'] = _details(raw['event'],node,data['number'],f"{owner}/{name}")
+            _enrichment['events_with_details'][raw['event']] += 1
+
+
+def _rest_item(node):
+    '''An issue or pull request from GraphQL (selected with `_item_fields`) in the shape of the `source.issue` of a REST
+    cross-reference, or None.'''
+    if not node or node.get('__typename') not in ('Issue','PullRequest'):
+        return None
+    item = {'html_url':node.get('url'),'number':node.get('number'),'title':node.get('title'),
+            'state':'open' if node.get('state') == 'OPEN' else 'closed','created_at':node.get('createdAt'),
+            'closed_at':node.get('closedAt'),'repository':{'full_name':(node.get('repository') or {}).get('nameWithOwner')},
+            'user':_rest_account(node.get('author'))}
+    if node['__typename'] == 'PullRequest':
+        item['pull_request'] = {'merged_at':node.get('mergedAt')}
+    return item
+
+
+def _details(event:str,node:dict,number:int,repository:str) -> dict:
+    '''What GraphQL gives about a timeline event of item `number` of `repository` (owner/name), in plain keys: `project`
+    (number, title, url) and `automated` (a project's automation made the change) for board events, `status_from` and
+    `status_to` for a status change, `target` (the other item, see `_rest_item`) with the `qualifier` of the link for
+    links between items, `closer` (the pull request that closed an issue) and `duplicate_of` for a closing, `issue_type`
+    and `issue_type_from`, and `base_from` and `base_to` for a changed target branch. What GraphQL no longer gives, such
+    as a deleted project or item, is left out.'''
+
+    details = {}
+    if 'wasAutomated' in node:
+        details['automated'] = node['wasAutomated']
+        if node.get('project'):
+            details['project'] = {key:node['project'].get(key) for key in ('number','title','url')}
+    if event == 'project_v2_item_status_changed':
+        details['status_from'],details['status_to'] = node.get('previousStatus') or None,node.get('status') or None
+    is_self = lambda item: bool(item) and item.get('number') == number and \
+        ((item.get('repository') or {}).get('nameWithOwner') or '').lower() == repository.lower()
+    if event in ('connected','disconnected'):
+        other = node.get('source') if is_self(node.get('subject')) else node.get('subject')
+        details['target'],details['qualifier'] = _rest_item(other),'linked'
+    elif event in ('marked_as_duplicate','unmarked_as_duplicate'):
+        if is_self(node.get('duplicate')):
+            details['target'],details['qualifier'] = _rest_item(node.get('canonical')),'canonical'
+        else:
+            details['target'],details['qualifier'] = _rest_item(node.get('duplicate')),'duplicate'
+    elif event in TARGETS:
+        field,details['qualifier'] = TARGETS[event]
+        details['target'] = _rest_item(node.get(field))
+    elif event == 'closed':
+        details['closer'],details['duplicate_of'] = _rest_item(node.get('closer')),_rest_item(node.get('duplicateOf'))
+    elif event.startswith('issue_type'):
+        details['issue_type'] = (node.get('issueType') or {}).get('name')
+        details['issue_type_from'] = (node.get('prevIssueType') or {}).get('name')
+    elif event == 'base_ref_changed':
+        details['base_from'],details['base_to'] = node.get('previousRefName'),node.get('currentRefName')
+    elif event == 'automatic_base_change_succeeded':
+        details['base_from'],details['base_to'] = node.get('oldBase'),node.get('newBase')
+    if details.get('target') is None:
+        details.pop('qualifier',None)
+    return {key:value for key,value in details.items() if value is not None}
+
+
+# Commands, written as Prow reads them: a line that starts with /word, outside HTML comments, such as `/lgtm` or
+# `/assign @someone`. A command line is kept as written, cut at COMMAND_CHARS characters.
+COMMAND = re.compile(r'/[A-Za-z][A-Za-z0-9-]*(?:\s.*)?')
+_HTML_COMMENT = re.compile(r'<!--.*?-->',re.S)
+COMMAND_CHARS = 100
+TEXT_BATCH = 50   # texts per query
+_UNAVAILABLE = object()   # a first version that GitHub no longer has
+
+
+def _commands(text) -> list:
+    '''The command lines of a text.'''
+    lines = (line.rstrip() for line in _HTML_COMMENT.sub('',text or '').splitlines())
+    return [line[:COMMAND_CHARS] for line in lines if COMMAND.fullmatch(line)]
+
+
+def _texts(batch:list):
+    '''(payload, node id, the text now, whether it may have been edited) of each description, comment and review of a
+    batch. REST gives no time of the last edit of a description, so every description is looked up. A comment or a
+    review from the timeline was edited if its `updated_at` differs from its time (as GraphQL's `lastEditedAt` showed
+    for 110 comments). A review from the review list has no `updated_at`, and only one with a text can have been edited
+    (a reply in a review thread has none).'''
+
+    for data,raws in batch:
+        yield data,data.get('node_id'),data.get('body'),True
+        for raw in raws:
+            if raw.get('event') == 'commented':
+                yield raw,raw.get('node_id'),raw.get('body'),raw.get('updated_at') != raw.get('created_at')
+            elif raw.get('event') == 'reviewed':
+                edited = raw['updated_at'] != raw.get('submitted_at') if raw.get('updated_at') else bool(raw.get('body'))
+                yield raw,raw.get('node_id'),raw.get('body'),edited
+
+
+def _set_commands(requester,batch:list) -> None:
+    '''Sets `commands` (see `_commands`) on the payloads of descriptions, comments and reviews, from each text as it was
+    first written, so that a command added by a later edit is not shown at the time of the text. A text whose first
+    version GitHub no longer has gets no commands, counted in `_enrichment['first_versions_unavailable']`.'''
+
+    texts = list(_texts(batch))
+    first = _first_versions(requester,[node for _,node,_,edited in texts if edited and node])
+    for payload,node,now,edited in texts:
+        version = first.get(node) if edited and node else None
+        if version is _UNAVAILABLE:
+            _enrichment['first_versions_unavailable'] += 1
+            continue
+        _enrichment['texts_edited'] += version is not None and version != now
+        lines = _commands(now if version is None else version)
+        if lines:
+            payload['commands'] = lines
+
+
+def _first_versions(requester,node_ids:list) -> dict:
+    '''Node id -> None when the text (a description, comment or review) was never edited, so that it is as it is now,
+    its first version from GitHub's edit history (the oldest entry, when the history holds the one made at the text's
+    creation), or _UNAVAILABLE when the history no longer holds that version or the text is gone.'''
+
+    query = lambda group: 'query { rateLimit { remaining resetAt } ' + ' '.join(
+        f'p{i}: node(id: {json.dumps(node_id)}) {{ ... on Comment {{ lastEditedAt includesCreatedEdit '
+        f'userContentEdits(last: 1) {{ nodes {{ diff }} }} }} }}' for i,node_id in enumerate(group)) + ' }'
+    found = {}
+    for node_id,node in _grouped(requester,node_ids,TEXT_BATCH,query):
+        if not node:
+            found[node_id] = _UNAVAILABLE
+        elif not node.get('lastEditedAt'):
+            found[node_id] = None
+        else:
+            edits = (node.get('userContentEdits') or {}).get('nodes') or []
+            version = edits[0].get('diff') if edits and edits[0] and node.get('includesCreatedEdit') else None
+            found[node_id] = _UNAVAILABLE if version is None else version
+    return found
+
+
+DIFF_BATCH = 20   # pull requests per query
+DIFF_FILES = 30   # files asked for with a pull request's other values (most change few), the rest 100 per query
+
+
+def _set_diffs(requester,owner:str,name:str,pulls:list) -> None:
+    '''Sets `diff` on each pull request's payload: its additions, deletions, number of changed files and the paths of
+    the changed files (GitHub lists at most 3,000 of them), from GraphQL, at extraction: the final diff of a closed pull
+    request, the current one of an open one. `_enrichment['files_capped']` gives the pull requests with more changed
+    files than listed.'''
+
+    def query(group):
+        parts = []
+        for i,(data,cursor) in enumerate(group):
+            after = f', after: {json.dumps(cursor)}' if cursor else ''
+            parts.append(f'p{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ pullRequest(number: {data["number"]}) {{ '
+                         f'additions deletions changedFiles files(first: {100 if cursor else DIFF_FILES}{after}) {{ '
+                         f'pageInfo {{ hasNextPage endCursor }} nodes {{ path }} }} }} }}')
+        return 'query { rateLimit { remaining resetAt } ' + ' '.join(parts) + ' }'
+
+    for data in pulls:   # from a failed earlier attempt
+        data.pop('diff',None)
+    wanted = [(data,None) for data in pulls]
+    while wanted:
+        later = []
+        for (data,_),answer in _grouped(requester,wanted,DIFF_BATCH,query):
+            pull = (answer or {}).get('pullRequest')
+            if not pull:
+                continue
+            if 'diff' not in data:
+                data['diff'] = {'additions':pull.get('additions'),'deletions':pull.get('deletions'),
+                                'changed_files':pull.get('changedFiles'),'files':[]}
+                _enrichment['pull_requests_with_diff'] += 1
+            files = pull.get('files') or {}
+            data['diff']['files'] += [node['path'] for node in files.get('nodes') or [] if node]
+            if (files.get('pageInfo') or {}).get('hasNextPage'):
+                later.append((data,files['pageInfo']['endCursor']))
+        wanted = later
+    for data in pulls:
+        diff = data.get('diff')
+        if diff and (diff['changed_files'] or 0) > len(diff['files']):
+            _enrichment['files_capped'][data['number']] = diff['changed_files']
+
+
+def _get_releases(repo) -> list:
+    '''Every published release of the repository (drafts, which only maintainers see, are passed over), oldest first:
+    id, tag, publication time, address, and the commits that it adds to the release published before it: those of the
+    comparison of the earlier release's tag with its own (`GET /repos/{owner}/{repo}/compare/{earlier}...{tag}`, 100
+    commits per request), every commit that its tag reaches and the earlier tag does not. The earliest release that lists
+    a commit is thus the first release that contains it: an earlier release on another line of releases does not reach
+    it either. The first release, and a release whose comparison GitHub refuses (a tag deleted since), list no commits
+    (None, listed in `_enrichment['releases_without_commits']`).'''
+
+    requester = repo._requester
+    listed,url,parameters = [],f"{repo.url}/releases",{"per_page":100}
+    while url:
+        headers,page = requester.requestJsonAndCheck("GET",url,parameters=parameters)
+        listed += [release for release in page or [] if not release.get('draft') and release.get('published_at')]
+        url,parameters = _next_page(headers),None
+    listed.sort(key=lambda release: (release['published_at'],release['id']))
+    releases = []
+    for earlier,release in zip([None] + listed,listed):
+        commits = None
+        if earlier is not None:
+            commits,url,parameters = [],f"{repo.url}/compare/{quote(earlier['tag_name'],safe='')}...{quote(release['tag_name'],safe='')}",{"per_page":100}
+            try:
+                while url:
+                    headers,page = requester.requestJsonAndCheck("GET",url,parameters=parameters)
+                    commits += [commit['sha'] for commit in page.get('commits') or []]
+                    url,parameters = _next_page(headers),None
+            except GithubException as e:
+                if e.status not in (404,422):
+                    raise
+                commits = None
+        if commits is None:
+            _enrichment['releases_without_commits'].append(release['tag_name'])
+        releases.append({'id':release['id'],'tag_name':release['tag_name'],'published_at':release['published_at'],
+                         'html_url':release.get('html_url'),'commits':commits})
+    return releases
