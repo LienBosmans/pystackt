@@ -157,7 +157,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     pending_references = {}     # event id -> (event, referenced item's object, source payload), resolved after the loop
     pending_targets = {}        # (event id, qualifier) -> (event, item payload, qualifier), the items that event details refer to
     named = {}                  # (type, key) -> project, issue_type, release or file object
-    merges = {}                 # merge commit SHA -> (pull request object, time of the merge), for the releases
+    merges = {}                 # pull request id -> (pull request object, merge commit SHA, time of the merge), for the releases
 
     event_types = {}
     events = {}
@@ -252,7 +252,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                     if new_event.event_type_description == 'referenced' and timeline_event_data.get('commit_id'):
                         pending_commit_links[new_event.id] = (new_event,timeline_event_data['commit_id'],'commit',"commit that made the reference")
                     if new_event.event_type_description == 'merged' and timeline_event_data.get('commit_id'):
-                        merges[timeline_event_data['commit_id']] = (issue_object,new_event.timestamp)
+                        merges[issue_object.id] = (issue_object,timeline_event_data['commit_id'],new_event.timestamp)
                     if timeline_event_data.get('details'):
                         _map_details(new_event,timeline_event_data,pending_targets,named,object_types,objects,object_attributes,
                                      object_attribute_values,relation_qualifiers,event_to_object)

@@ -1187,6 +1187,17 @@ class ReleasesTest(unittest.TestCase):
         self.assertEqual([(r["tag_name"], r["commits"]) for r in releases], [("v1.0.0", None), ("v1.0.1", ["fix"]), ("v1.1.0", None)])
         self.assertEqual(get_data._enrichment["releases_without_commits"], ["v1.0.0", "v1.1.0"])
 
+    def test_pull_requests_with_the_same_merge_commit_are_each_released(self):
+        """GitHub marks a pull request whose commits are already in the base as merged with the same commit as the one
+        that brought them there."""
+        def merged(number, time):
+            return issue(number, "2024-06-01T00:00:00Z", [{"event": "merged", "created_at": time, "actor": ALICE, "commit_id": "m"},
+                                                          {"event": "closed", "created_at": time, "actor": ALICE}], pull_request={"url": "p"})
+        db, summary = extract(tempfile.mkdtemp(), issues=[merged(31, "2024-06-03T01:00:00Z"), merged(30, "2024-06-03T00:00:00Z")],
+                              releases=[{"id": 1, "tag_name": "v1", "published_at": "2024-06-10T00:00:00Z", "html_url": "r", "commits": ["m"]}])
+        self.assertEqual([d for d, _, _, _ in event_rows(db, "released")], ["released (#31)", "released (#30)"])
+        self.assertEqual(summary["releases"]["released"], 2)
+
 
 def item_payload(number, repo="owner/repo", pull=False):
     """An item that an event's details refer to, as get_data._rest_item gives it."""

@@ -778,9 +778,10 @@ def _map_releases(releases:list,merges:dict,named:dict,event_types:dict,events:d
                   event_to_object:dict) -> dict:
     '''Adds a `released` event for every merged pull request whose merge commit is in a release (see
     get_data._get_releases), at the publication of the first release that contains it, linked to the pull request and
-    to a `release` object (key its tag, with its tag and address, qualifier `release`). `merges`: merge commit SHA ->
-    (pull request object, time of the merge). A release published before the merge (its tag moved later) is passed
-    over. Returns counts.'''
+    to a `release` object (key its tag, with its tag and address, qualifier `release`). `merges`: pull request id ->
+    (pull request object, merge commit SHA, time of the merge). Two pull requests can have the same merge commit, when
+    the commits of one were already in the base, and each gets its event. A release published before the merge (its tag
+    moved later) is passed over. Returns counts.'''
 
     first = {}
     for release in releases:
@@ -788,7 +789,7 @@ def _map_releases(releases:list,merges:dict,named:dict,event_types:dict,events:d
             first.setdefault(sha,release)
     _get_or_create_qualifier('release',relation_qualifiers)
     counts = {'released':0,'published_before_the_merge':0}
-    for sha,(pull_object,merged_at) in merges.items():
+    for pull_object,sha,merged_at in merges.values():
         release = first.get(sha)
         if release is None:
             continue
