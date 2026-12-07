@@ -776,30 +776,36 @@ def _time_at_first_use(named:dict,events:dict,event_to_object:dict,object_to_obj
 def _map_releases(releases:list,merges:dict,named:dict,event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict,
                   object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict,relation_qualifiers:dict,
                   event_to_object:dict) -> dict:
-    '''Adds a `released` event for every merged pull request whose merge commit is in a release (see
-    get_data._get_releases), at the publication of the first release that contains it, linked to the pull request and
-    to a `release` object (key its tag, with its tag and address, qualifier `release`). `merges`: pull request id ->
-    (pull request object, merge commit SHA, time of the merge). Two pull requests can have the same merge commit, when
-    the commits of one were already in the base, and each gets its event. A release published before the merge (its tag
-    moved later) is passed over. Returns counts.'''
+    '''Adds events for every merged pull request whose merge commit is in a release (see get_data._get_releases):
+    `released` at the publication of the first full release that contains it, and `prereleased` at the publication of
+    the first release that contains it when that is a prerelease (published before that full release), each linked to
+    the pull request and to a `release` object (key its tag, with its tag, address and whether it is a prerelease,
+    qualifier `release`). `merges`: pull request id -> (pull request object, merge commit SHA, time of the merge). Two
+    pull requests can have the same merge commit, when the commits of one were already in the base, and each gets its
+    events. A release published before the merge (its tag moved later) gives the pull request no event of its kind.
+    Returns counts.'''
 
-    first = {}
+    first,first_full = {},{}
     for release in releases:
         for sha in release['commits'] or []:
             first.setdefault(sha,release)
+            if not release['prerelease']:
+                first_full.setdefault(sha,release)
     _get_or_create_qualifier('release',relation_qualifiers)
-    counts = {'released':0,'published_before_the_merge':0}
+    counts = {'released':0,'prereleased':0,'published_before_the_merge':0}
     for pull_object,sha,merged_at in merges.values():
-        release = first.get(sha)
-        if release is None:
-            continue
-        if _parse_time(release['published_at']) < _parse_time(merged_at):
-            counts['published_before_the_merge'] += 1
-            continue
-        event = _new_timeline_event(pull_object,{'event':'released','created_at':release['published_at']},event_types,events,event_attributes,event_attribute_values)
-        release_object = _get_object_named('release',release['tag_name'],[('tag','varchar',release['tag_name']),('url','varchar',release.get('html_url'))],
-                                           release['published_at'],named,object_types,objects,object_attributes,object_attribute_values)
-        _link_event_to_object(event,pull_object,'timeline_event','released',relation_qualifiers,event_to_object)
-        _link_event_to_object(event,release_object,'release',"first release that contains the merge",relation_qualifiers,event_to_object)
-        counts['released'] += 1
+        earliest = first.get(sha)
+        for event_type,release in (('prereleased',earliest if earliest and earliest['prerelease'] else None),('released',first_full.get(sha))):
+            if release is None:
+                continue
+            if _parse_time(release['published_at']) < _parse_time(merged_at):
+                counts['published_before_the_merge'] += 1
+                continue
+            event = _new_timeline_event(pull_object,{'event':event_type,'created_at':release['published_at']},event_types,events,event_attributes,event_attribute_values)
+            release_object = _get_object_named('release',release['tag_name'],[('tag','varchar',release['tag_name']),('url','varchar',release.get('html_url')),
+                                                                              ('prerelease','varchar',_boolean(release['prerelease']))],
+                                               release['published_at'],named,object_types,objects,object_attributes,object_attribute_values)
+            _link_event_to_object(event,pull_object,'timeline_event',event_type,relation_qualifiers,event_to_object)
+            _link_event_to_object(event,release_object,'release',"first release of its kind that contains the merge",relation_qualifiers,event_to_object)
+            counts[event_type] += 1
     return counts

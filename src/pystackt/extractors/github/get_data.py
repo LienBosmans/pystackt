@@ -1,5 +1,6 @@
 import base64
 from collections import Counter
+import copy
 from datetime import datetime, timezone
 from functools import lru_cache
 import json
@@ -568,7 +569,8 @@ def _graphql(requester,query:str,variables:dict,attempts:int=5,missing_ok:bool=F
     waits for the reset when fewer than 100 points remain. Server errors and lost connections are repeated by the
     client's GithubRetry (see RETRY_BACKOFF). An answer with errors but no data, such as GraphQL's report of a query
     stopped after 10 s, is repeated after 10 s, 30 s, 90 s and 270 s. With `missing_ok`, an answer whose only errors
-    are objects that GraphQL cannot find (deleted since they were listed, given as null) is returned. A query that
+    are objects that GraphQL cannot find (deleted since they were listed) or may not show (such as an item of a private
+    repository), given as null, is returned. A query that
     exceeds GraphQL's resource limits raises `_TooLarge` at once, so that the caller can ask for less.'''
 
     failures = waits = 0
@@ -592,7 +594,7 @@ def _graphql(requester,query:str,variables:dict,attempts:int=5,missing_ok:bool=F
             raise _InsufficientScopes(scopes)
         if any(e.get('type') == 'RESOURCE_LIMITS_EXCEEDED' or (e.get('message') or '').startswith('Resource limits') for e in errors):
             raise _TooLarge(errors[0].get('message'))
-        if missing_ok and body.get('data') and all(e.get('type') == 'NOT_FOUND' for e in errors):
+        if missing_ok and body.get('data') and all(e.get('type') in ('NOT_FOUND','FORBIDDEN') for e in errors):
             errors = []
         if errors or not body.get('data'):
             # a query that GraphQL rejects (an error with a code, such as a field it does not know) fails again
@@ -749,7 +751,7 @@ def _reset_enrichment() -> None:
     _enrichment.clear()
     _enrichment.update(reviews_added={},events_with_details=Counter(),events_without_details=Counter(),
                        texts_edited=0,first_versions_unavailable=0,pull_requests_with_diff=0,files_capped={},
-                       releases_without_commits=[])
+                       releases_without_commits=[],items_without_additions={})
 
 
 _reset_enrichment()
@@ -758,15 +760,27 @@ _reset_enrichment()
 def _enrich_batch(repo,batch:list) -> None:
     '''Adds to the payloads of a batch of fetched items (`[(item payload, its timeline's payloads)]`), in place, what
     GitHub's REST payloads lack: the details of some timeline events (`_set_details`), the commands in descriptions,
-    comments and reviews as they were first written (`_set_commands`) and the diff of each pull request (`_set_diffs`).'''
+    comments and reviews as they were first written (`_set_commands`) and the diff of each pull request (`_set_diffs`).
+    If adding fails, the payloads are left without any of it and the counts in `_enrichment` as they were, and the
+    error is raised.'''
 
     if not batch:
         return
     requester = repo._requester
     owner,name = urlparse(repo.url).path.split('/')[2:4]
-    _set_details(requester,owner,name,batch)
-    _set_commands(requester,batch)
-    _set_diffs(requester,owner,name,[data for data,_ in batch if data.get('pull_request')])
+    counts = copy.deepcopy(_enrichment)
+    try:
+        _set_details(requester,owner,name,batch)
+        _set_commands(requester,batch)
+        _set_diffs(requester,owner,name,[data for data,_ in batch if data.get('pull_request')])
+    except Exception:
+        _enrichment.clear()
+        _enrichment.update(counts)
+        for data,raws in batch:
+            for payload in (data,*raws):
+                for key in ('details','commands','diff'):
+                    payload.pop(key,None)
+        raise
 
 
 def _grouped(requester,parts:list,size:int,query):
@@ -847,13 +861,15 @@ def _detailed(kind:str,raw:dict) -> bool:
 def _set_details(requester,owner:str,name:str,batch:list) -> None:
     '''Sets `details` (see `_details`) on the timeline payloads of DETAILED_EVENTS, from GraphQL's timeline of each item
     filtered by these types and matched by node id, for up to DETAIL_BATCH items per query. Each item asks for as many
-    events as REST lists (GraphQL counts points by the number asked for), and for more page by page.
-    `_enrichment['events_without_details']` counts the events that GraphQL did not give.'''
+    events as REST lists (GraphQL counts points by the number asked for), and for more page by page. A type that
+    GraphQL's timeline of the item's kind lacks is not asked for. `_enrichment['events_without_details']` counts the
+    events that GraphQL did not give.'''
 
     wanted = []
     for data,raws in batch:
         kind = 'PullRequest' if data.get('pull_request') else 'Issue'
-        listed = [raw for raw in raws if _detailed(kind,raw)]
+        available = {graphql_type for _,graphql_type in _types_of(requester,kind)}
+        listed = [raw for raw in raws if _detailed(kind,raw) and DETAILED_EVENTS[raw['event']][0] in available]
         if listed:
             wanted.append((data['number'],kind,sorted({DETAILED_EVENTS[raw['event']][0] for raw in listed}),min(100,len(listed)),None))
 
@@ -1061,12 +1077,16 @@ def _set_diffs(requester,owner:str,name:str,pulls:list) -> None:
 
 def _get_releases(repo) -> list:
     '''Every published release of the repository (drafts, which only maintainers see, are passed over), oldest first:
-    id, tag, publication time, address, and the commits that it adds to the release published before it: those of the
-    comparison of the earlier release's tag with its own (`GET /repos/{owner}/{repo}/compare/{earlier}...{tag}`, 100
-    commits per request), every commit that its tag reaches and the earlier tag does not. The earliest release that lists
-    a commit is thus the first release that contains it: an earlier release on another line of releases does not reach
-    it either. The first release, and a release whose comparison GitHub refuses (a tag deleted since), list no commits
-    (None, listed in `_enrichment['releases_without_commits']`).'''
+    id, tag, publication time, address, whether it is a prerelease (such as an alpha or a release candidate), and the
+    commits that it adds to an earlier release: those of the comparison of the earlier release's tag with its own
+    (`GET /repos/{owner}/{repo}/compare/{earlier}...{tag}`, 100 commits per request), every commit that its tag reaches
+    and the earlier tag does not. A prerelease is compared with the release published just before it, a full release
+    with the full release published before it, or with the first release when there is none. The earliest release that
+    lists a commit is thus the first release that contains it, and the earliest full release that lists it the first
+    full release that contains it: an earlier release does not reach it, and a release that does lists it unless the
+    release it is compared with reaches it, which is then the earlier one. The first release, and a release whose
+    comparison GitHub refuses (a tag deleted since), list no commits (None, listed in
+    `_enrichment['releases_without_commits']`).'''
 
     requester = repo._requester
     listed,url,parameters = [],f"{repo.url}/releases",{"per_page":100}
@@ -1075,8 +1095,12 @@ def _get_releases(repo) -> list:
         listed += [release for release in page or [] if not release.get('draft') and release.get('published_at')]
         url,parameters = _next_page(headers),None
     listed.sort(key=lambda release: (release['published_at'],release['id']))
-    releases = []
-    for earlier,release in zip([None] + listed,listed):
+    releases,last_full = [],None
+    for i,release in enumerate(listed):
+        prerelease = bool(release.get('prerelease'))
+        earlier = (listed[i - 1] if prerelease else last_full or listed[0]) if i else None
+        if not prerelease:
+            last_full = release
         commits = None
         if earlier is not None:
             commits,url,parameters = [],f"{repo.url}/compare/{quote(earlier['tag_name'],safe='')}...{quote(release['tag_name'],safe='')}",{"per_page":100}
@@ -1092,5 +1116,5 @@ def _get_releases(repo) -> list:
         if commits is None:
             _enrichment['releases_without_commits'].append(release['tag_name'])
         releases.append({'id':release['id'],'tag_name':release['tag_name'],'published_at':release['published_at'],
-                         'html_url':release.get('html_url'),'commits':commits})
+                         'html_url':release.get('html_url'),'prerelease':prerelease,'commits':commits})
     return releases

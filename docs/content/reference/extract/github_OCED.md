@@ -12,7 +12,7 @@
 | **External issue** | An issue or pull request outside the extraction (another repository, or not extracted) that references an extracted issue or pull request, or that an event of one refers to. |
 | **Project**   | A GitHub project (board) that a board event refers to. |
 | **Issue type** | An issue type that an issue type event sets, changes or removes. |
-| **Release**   | A published release, linked from the `released` events of the pull requests it was the first to contain. |
+| **Release**   | A published release, linked from the `released` or `prereleased` events of the pull requests it was the first of its kind to contain. |
 | **File**      | A file that one or more pull requests changed, in their diff at extraction. |
 
 > **Note:** The committer of a commit is a git identity, not a GitHub account: there is one user object per e-mail address, which is not stored, named after the committer (`committer:<name>`). One person can therefore have several such objects, and two of them can share a name. The attributes of an account (`login`, `type`, `url`) are its values at extraction, stamped with the account's creation time.  
@@ -43,7 +43,7 @@
 | Pull request | **additions**, **deletions**, **changed_files** | Its diff at extraction. |
 | Project | **number**, **title**, **url** | The project's number, its title at extraction and its address. |
 | Issue type | **name**          | The type's name at extraction. |
-| Release | **tag**, **url**     | The release's tag and address. |
+| Release | **tag**, **url**, **prerelease** | The release's tag and address, and whether it is a prerelease (such as an alpha or a release candidate). |
 | File    | **path**             | Path of the file in the repository. |
 
 > **Note:** "Committers" do not have user attributes.  
@@ -55,7 +55,8 @@
 | **All GitHub timeline events**  | [See GithHub documentation for more details.](https://docs.github.com/en/rest/using-the-rest-api/issue-event-types) `line-commented` and `commit-commented` give one event per comment. |
 | **Created**   | The opening of an issue or pull request.   |
 | **Pushed**    | An update of a pull request's branch, from the repository activity list (`push_records=True`). |
-| **Released**  | The publication of the first release that contains a merged pull request's merge commit. |
+| **Released**  | The publication of the first full release (not a prerelease) that contains a merged pull request's merge commit. |
+| **Prereleased** | The publication of the first release that contains a merged pull request's merge commit, when that is a prerelease. |
 
 ## Event Attributes  
 
@@ -101,7 +102,7 @@
 | Sub-issue, parent-issue, blocking and blocked-by events | Issue or External issue | **sub_issue**, **parent**, **blocking**, **blocked_by** | The other issue. |
 | Marked as duplicate, Unmarked as duplicate    | Issue, Pull request or External issue | **canonical**, **duplicate** | The original (on the duplicate), or the duplicate (on the original). |
 | Closed                                        | Pull request, Issue or External issue | **closer**, **duplicate_of** | The pull request whose merge closed the issue, and the original of an issue closed as a duplicate. |
-| Released                                      | Pull request, Release | **timeline_event**, **release** | The pull request and the release. |
+| Released, Prereleased                         | Pull request, Release | **timeline_event**, **release** | The pull request and the release. |
 
 > **Note:** actor is not available for the event type `committed`.  
 

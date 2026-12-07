@@ -107,7 +107,9 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     descriptions, comments and reviews as first written (attribute `commands`), and each pull request's diff at
     extraction (see `_new_pull_request_attributes`, with its branches from the pull request listing). The GitHub App
     through which an event was made is kept (`via_app`). A merged pull request gets a `released` event at the
-    publication of the first release that contains its merge commit (see `_get_releases` and `_map_releases`).
+    publication of the first full release that contains its merge commit, and a `prereleased` event at the first
+    prerelease that contains it, if one came earlier (see `_get_releases` and `_map_releases`). An item for which the
+    additions fail is mapped without them and listed in the summary's `enrichment` (`items_without_additions`).
 
     `push_records` (default False) adds the updates of every pull request's branch from the repository's activity
     record (`GET /repos/{owner}/{repo}/activity`), with GitHub's time: `pushed` events with the branch heads before and
@@ -481,7 +483,7 @@ def _issues_with_timelines(issues,repo,lookahead:int=LOOKAHEAD):
     fetched first, one request at a time, what their REST payloads lack is added (see `_enrich_batch`), and their
     accounts are registered for a batch lookup of their profiles (see `_get_user_data`). Mapping, and therefore every
     id, follows the listing order. If adding fails for the batch, it is added item by item, and an item for which it
-    still fails gets the error as its timeline's, so that the item is skipped when it is mapped."""
+    still fails is mapped without it and listed in `_enrichment['items_without_additions']`."""
 
     iterator = iter(issues)
     while True:
@@ -497,8 +499,8 @@ def _issues_with_timelines(issues,repo,lookahead:int=LOOKAHEAD):
             for issue_data,timeline in fetched:
                 try:
                     _enrich_batch(repo,[(issue_data,[event.raw_data for event in timeline.received()])])
-                except Exception as e:   # raised when the item is mapped, which skips it
-                    timeline.error = e
+                except Exception as e:
+                    _enrichment['items_without_additions'][issue_data['number']] = f"{type(e).__name__}: {e}"[:300]
         for issue_data,timeline in zip(batch_data,timelines):   # an error of the fetch is raised when the item is mapped
             _register_accounts(issue_data,timeline.received())
         yield from zip(batch,batch_data,timelines)

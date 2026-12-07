@@ -392,9 +392,9 @@ class ExtractorTest(unittest.TestCase):
             on t.id = o.object_type_id where t.description in ('issue', 'pull_request')""")}
         self.assertEqual(items, {"#1"})
 
-    def test_failed_addition_skips_its_item_only(self):
+    def test_failed_addition_maps_its_item_without_it(self):
         """When adding what REST payloads lack fails for a batch, it is added item by item, and an item for which it
-        still fails is skipped when it is mapped."""
+        still fails is mapped without it and listed."""
         calls = []
 
         def enrich(repo, batch):
@@ -403,10 +403,10 @@ class ExtractorTest(unittest.TestCase):
                 raise RuntimeError("GraphQL errors")
         db, summary = extract(tempfile.mkdtemp(), issues=ISSUES[2:], enrich=enrich)
         self.assertEqual(calls, [[1, 2], [2], [1]])
-        self.assertEqual(list(summary["skipped"]), [2])
+        self.assertEqual((summary["skipped"], summary["enrichment"]["items_without_additions"]), ({}, {2: "RuntimeError: GraphQL errors"}))
         items = {d for d, in rows(db, """select o.description from main.objects o join main.object_types t
             on t.id = o.object_type_id where t.description in ('issue', 'pull_request')""")}
-        self.assertEqual(items, {"#1"})
+        self.assertEqual(items, {"#1", "#2"})
 
     def test_failed_issue_leaves_no_trace(self):
         items = {d for d, in rows(self.db, """select o.description from main.objects o join main.object_types t
@@ -1084,8 +1084,10 @@ class DetailsTest(unittest.TestCase):
 
     def test_events_are_matched_by_node_id_and_counted_when_missing(self):
         raws = [{"event": "connected", "node_id": "CE1"}, {"event": "labeled", "node_id": "LE1"},
-                {"event": "sub_issue_added", "node_id": "SE1"}, {"event": "base_ref_changed", "node_id": "BE1"}]   # an issue has no target branch
+                {"event": "sub_issue_added", "node_id": "SE1"}, {"event": "base_ref_changed", "node_id": "BE1"},   # an issue has no target branch
+                {"event": "blocked_by_added", "node_id": "BB1"}]   # a type that this GraphQL schema lacks
         queries = []
+        types = [("CONNECTED_EVENT", "ConnectedEvent"), ("SUB_ISSUE_ADDED_EVENT", "SubIssueAddedEvent")]
 
         def grouped(requester, parts, size, query):
             queries.append(query(parts))
@@ -1093,13 +1095,31 @@ class DetailsTest(unittest.TestCase):
                 yield part, {"issueOrPullRequest": {"timelineItems": {"pageInfo": {"hasNextPage": False}, "nodes": [
                     {"__typename": "ConnectedEvent", "id": "CE1", "subject": graphql_item(5), "source": graphql_item(9, "PullRequest")}]}}}
         get_data._reset_enrichment()
-        with patch.object(get_data, "_grouped", grouped):
+        with patch.object(get_data, "_grouped", grouped), patch.object(get_data, "_types_of", lambda requester, kind: types):
             get_data._set_details(None, "owner", "repo", [({"number": 5}, raws)])
         self.assertIn("timelineItems(first: 2, itemTypes: [CONNECTED_EVENT, SUB_ISSUE_ADDED_EVENT])", queries[0])
         self.assertIn("... on Issue {", queries[0])
         self.assertEqual(raws[0]["details"]["target"]["number"], 9)
         self.assertNotIn("details", raws[2])
-        self.assertEqual(dict(get_data._enrichment["events_without_details"]), {"sub_issue_added": 1})
+        self.assertEqual(dict(get_data._enrichment["events_without_details"]), {"sub_issue_added": 1, "blocked_by_added": 1})
+
+    def test_failed_addition_leaves_payloads_and_counts_as_they_were(self):
+        data, raws = {"number": 5, "pull_request": {"url": "p"}}, [{"event": "connected", "node_id": "CE1"}]
+
+        def details(requester, owner, name, batch):
+            raws[0]["details"] = {"target": {"number": 9}}
+            get_data._enrichment["events_with_details"]["connected"] += 1
+
+        def commands(requester, batch):
+            data["commands"] = ["/lgtm"]
+            raise RuntimeError("GraphQL errors")
+        get_data._reset_enrichment()
+        repo = SimpleNamespace(_requester=None, url="https://api.github.com/repos/owner/repo")
+        with patch.object(get_data, "_set_details", details), patch.object(get_data, "_set_commands", commands), \
+             self.assertRaises(RuntimeError):
+            get_data._enrich_batch(repo, [(data, raws)])
+        self.assertEqual((data, raws), ({"number": 5, "pull_request": {"url": "p"}}, [{"event": "connected", "node_id": "CE1"}]))
+        self.assertEqual(dict(get_data._enrichment["events_with_details"]), {})
 
 
 class GraphQLBatchTest(unittest.TestCase):
@@ -1120,8 +1140,9 @@ class GraphQLBatchTest(unittest.TestCase):
         self.assertEqual(got, [(x, x) for x in "abcde"])
         self.assertEqual(sizes, [4, 2, 2, 1])
 
-    def test_objects_not_found_are_given_as_none(self):
-        body = {"data": {"p0": None, "p1": {"x": 1}}, "errors": [{"type": "NOT_FOUND", "path": ["p0"]}]}
+    def test_objects_not_found_or_not_shown_are_given_as_none(self):
+        body = {"data": {"p0": None, "p1": {"x": 1}, "p2": None},
+                "errors": [{"type": "NOT_FOUND", "path": ["p0"]}, {"type": "FORBIDDEN", "path": ["p2"]}]}
         self.assertEqual(get_data._graphql(self.requester(body), "q", {}, missing_ok=True), body["data"])
 
     def test_resource_limits_raise_at_once(self):
@@ -1187,6 +1208,23 @@ class ReleasesTest(unittest.TestCase):
         self.assertEqual([(r["tag_name"], r["commits"]) for r in releases], [("v1.0.0", None), ("v1.0.1", ["fix"]), ("v1.1.0", None)])
         self.assertEqual(get_data._enrichment["releases_without_commits"], ["v1.0.0", "v1.1.0"])
 
+    def test_a_prerelease_is_compared_with_the_release_before_and_a_full_release_with_the_full_release_before(self):
+        listing = [{"id": i, "tag_name": tag, "published_at": f"2024-0{i + 1}-01T00:00:00Z", "draft": False, "prerelease": pre, "html_url": tag}
+                   for i, (tag, pre) in enumerate([("v1.0.0-beta.1", True), ("v1.0.0", False), ("v1.1.0-rc.1", True),
+                                                   ("v1.0.1", False), ("v1.1.0", False)])]
+        asked = []
+
+        def request(verb, url, parameters=None):
+            if url.endswith("/releases"):
+                return {}, listing
+            asked.append(url.split("/compare/")[1])
+            return {}, {"commits": [{"sha": url.split("...")[1]}]}
+        get_data._reset_enrichment()
+        releases = get_data._get_releases(SimpleNamespace(url="https://api.github.com/repos/o/r",
+                                                          _requester=SimpleNamespace(requestJsonAndCheck=request)))
+        self.assertEqual(asked, ["v1.0.0-beta.1...v1.0.0", "v1.0.0...v1.1.0-rc.1", "v1.0.0...v1.0.1", "v1.0.1...v1.1.0"])
+        self.assertEqual([r["prerelease"] for r in releases], [True, False, True, False, False])
+
     def test_pull_requests_with_the_same_merge_commit_are_each_released(self):
         """GitHub marks a pull request whose commits are already in the base as merged with the same commit as the one
         that brought them there."""
@@ -1194,7 +1232,8 @@ class ReleasesTest(unittest.TestCase):
             return issue(number, "2024-06-01T00:00:00Z", [{"event": "merged", "created_at": time, "actor": ALICE, "commit_id": "m"},
                                                           {"event": "closed", "created_at": time, "actor": ALICE}], pull_request={"url": "p"})
         db, summary = extract(tempfile.mkdtemp(), issues=[merged(31, "2024-06-03T01:00:00Z"), merged(30, "2024-06-03T00:00:00Z")],
-                              releases=[{"id": 1, "tag_name": "v1", "published_at": "2024-06-10T00:00:00Z", "html_url": "r", "commits": ["m"]}])
+                              releases=[{"id": 1, "tag_name": "v1", "published_at": "2024-06-10T00:00:00Z", "html_url": "r", "prerelease": False,
+                                         "commits": ["m"]}])
         self.assertEqual([d for d, _, _, _ in event_rows(db, "released")], ["released (#31)", "released (#30)"])
         self.assertEqual(summary["releases"]["released"], 2)
 
@@ -1235,8 +1274,10 @@ ENRICHED_HEADS = {21: {"head_ref": "21-fix", "head_repo": "owner/repo", "base_re
                        "created_at": "2024-06-01T00:00:00Z", "closed_at": "2024-06-04T00:00:00Z"},
                   22: {"head_ref": "patch", "head_repo": None, "base_ref": "main", "from_fork": True,
                        "created_at": "2024-06-05T00:00:00Z", "closed_at": "2024-06-12T00:00:00Z"}}
-RELEASES = [{"id": 1, "tag_name": "v1.0.0", "published_at": "2024-05-01T00:00:00Z", "html_url": "r1", "commits": None},
-            {"id": 2, "tag_name": "v1.1.0", "published_at": "2024-06-10T00:00:00Z", "html_url": "r2", "commits": ["m21", "m22", "other"]}]
+RELEASES = [{"id": 1, "tag_name": "v1.0.0", "published_at": "2024-05-01T00:00:00Z", "html_url": "r1", "prerelease": False, "commits": None},
+            {"id": 3, "tag_name": "v1.1.0-rc.1", "published_at": "2024-06-05T00:00:00Z", "html_url": "r3", "prerelease": True, "commits": ["m21"]},
+            {"id": 2, "tag_name": "v1.1.0", "published_at": "2024-06-10T00:00:00Z", "html_url": "r2", "prerelease": False,
+             "commits": ["m21", "m22", "other"]}]   # compared with v1.0.0, so it lists m21 again
 
 
 class EnrichedExtractionTest(unittest.TestCase):
@@ -1292,11 +1333,15 @@ class EnrichedExtractionTest(unittest.TestCase):
             group by 1"""))
         self.assertEqual(times, {f"project:{BOARD['url']}": "2024-05-02T00:00:00Z", "file:src/a.js": "2024-06-01T00:00:00Z"})
 
-    def test_a_merge_gets_its_first_release(self):
-        released = event_rows(self.db, "released")
+    def test_a_merge_gets_its_first_prerelease_and_its_first_full_release(self):
+        released = event_rows(self.db, "released") + event_rows(self.db, "prereleased")
         self.assertEqual([(d, ts, sorted(links)) for d, ts, _, links in released],
-                         [("released (#21)", "2024-06-10T00:00:00Z", [("release", "release:v1.1.0"), ("timeline_event", "#21")])])
-        self.assertEqual(self.summary["releases"], {"released": 1, "published_before_the_merge": 1, "published": 2})
+                         [("released (#21)", "2024-06-10T00:00:00Z", [("release", "release:v1.1.0"), ("timeline_event", "#21")]),
+                          ("prereleased (#21)", "2024-06-05T00:00:00Z", [("release", "release:v1.1.0-rc.1"), ("timeline_event", "#21")])])
+        self.assertEqual(self.summary["releases"], {"released": 1, "prereleased": 1, "published_before_the_merge": 1, "published": 3})
+        flags = dict(rows(self.db, """select o.description, v.attribute_value from main.object_attribute_values v join main.object_attributes a
+            on a.id = v.object_attribute_id join main.objects o on o.id = v.object_id where a.description = 'prerelease'"""))
+        self.assertEqual(flags, {"release:v1.1.0": "false", "release:v1.1.0-rc.1": "true"})
 
     def test_ocel_export(self):
         sqlite = os.path.join(os.path.dirname(self.db), "log.sqlite")
