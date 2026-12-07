@@ -490,23 +490,35 @@ def _database_id(node_id:str) -> int:
     return values[-1]
 
 
+def _next_cursor(connection:dict,received:int):
+    '''The cursor to continue a timeline filtered by item types from, or None at its end, given the number of events
+    `received` from it so far. GraphQL can end such a timeline early, with fewer events than asked for and no next page,
+    when the page asked for covers its last events (seen on board status changes), and gives the rest after the last
+    cursor. So a timeline that has given fewer events than its `totalCount` goes on while its pages bring events.'''
+
+    info = connection.get('pageInfo') or {}
+    if info.get('hasNextPage') or (connection.get('nodes') and received < (connection.get('totalCount') or 0)):
+        return info.get('endCursor')
+    return None
+
+
 def _timeline_nodes(requester,kind:str,owner:str,name:str,number:int) -> dict:
     '''Every issue event of one item from GraphQL, per GraphQL type: {type: [nodes]}, with the node id and the time, and
     the actor for the FROM_GRAPHQL types. One query asks for 100 events of every type at once, and the next queries
-    continue only the types with more. A type that GraphQL refuses because the token lacks a scope (project V2 events
-    and `ConvertedFromDraftEvent` need read:project) is left out for the rest of the extraction and reported in
-    `_completion['types_unavailable']`.'''
+    continue only the types with more (see `_next_cursor`). A type that GraphQL refuses because the token lacks a scope
+    (project V2 events and `ConvertedFromDraftEvent` need read:project) is left out for the rest of the extraction and
+    reported in `_completion['types_unavailable']`.'''
 
     field = 'pullRequest' if kind == 'PullRequest' else 'issue'
     found = None
     while found is None:
         types = [t for t in _types_of(requester,kind) if t[1] not in _completion['types_unavailable']]
         found = {graphql_type:[] for _,graphql_type in types}
-        cursors = dict.fromkeys(range(len(types)))
+        cursors,received = dict.fromkeys(range(len(types))),Counter()
         while cursors:
             # one connection per line: GraphQL locates a refused field by its line
             connections = '\n'.join(f't{i}: timelineItems(first: 100, after: $c{i}, itemTypes: [{types[i][0]}]) '
-                                    f'{{ pageInfo {{ hasNextPage endCursor }} nodes {{ __typename ... on {types[i][1]} '
+                                    f'{{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ __typename ... on {types[i][1]} '
                                     f'{{ id createdAt {f"actor {{ {_ACCOUNT} }}" if types[i][1] in FROM_GRAPHQL else ""} }} }} }}'
                                     for i in cursors)
             query = (f'query($owner: String!, $name: String!, $number: Int!, {", ".join(f"$c{i}: String" for i in cursors)}) {{\n'
@@ -526,9 +538,9 @@ def _timeline_nodes(requester,kind:str,owner:str,name:str,number:int) -> dict:
             for i in list(cursors):   # a copy: finished types are removed
                 connection = item[f't{i}']
                 found[types[i][1]].extend(node for node in connection['nodes'] if node)
-                if connection['pageInfo']['hasNextPage']:
-                    cursors[i] = connection['pageInfo']['endCursor']
-                else:
+                received[i] += len(connection['nodes'])
+                cursors[i] = _next_cursor(connection,received[i])
+                if cursors[i] is None:
                     del cursors[i]
     return found
 
@@ -861,9 +873,9 @@ def _detailed(kind:str,raw:dict) -> bool:
 def _set_details(requester,owner:str,name:str,batch:list) -> None:
     '''Sets `details` (see `_details`) on the timeline payloads of DETAILED_EVENTS, from GraphQL's timeline of each item
     filtered by these types and matched by node id, for up to DETAIL_BATCH items per query. Each item asks for as many
-    events as REST lists (GraphQL counts points by the number asked for), and for more page by page. A type that
-    GraphQL's timeline of the item's kind lacks is not asked for. `_enrichment['events_without_details']` counts the
-    events that GraphQL did not give.'''
+    events as REST lists (GraphQL counts points by the number asked for), and for more page by page (see
+    `_next_cursor`). A type that GraphQL's timeline of the item's kind lacks is not asked for.
+    `_enrichment['events_without_details']` counts the events that GraphQL did not give.'''
 
     wanted = []
     for data,raws in batch:
@@ -880,17 +892,19 @@ def _set_details(requester,owner:str,name:str,batch:list) -> None:
             fragments = ' '.join(f'... on {t} {{ id {fields} }}' for t,fields in DETAILED_EVENTS.values() if t in types)
             parts.append(f'p{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ issueOrPullRequest(number: {number}) {{ '
                          f'... on {kind} {{ timelineItems(first: {first}{after}, itemTypes: [{", ".join(map(_enum_name,types))}]) {{ '
-                         f'pageInfo {{ hasNextPage endCursor }} nodes {{ __typename {fragments} }} }} }} }} }}')
+                         f'totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ __typename {fragments} }} }} }} }} }}')
         return 'query { rateLimit { remaining resetAt } ' + ' '.join(parts) + ' }'
 
-    nodes = {}
+    nodes,received = {},Counter()
     while wanted:
         later = []
         for (number,kind,types,_,_),answer in _grouped(requester,wanted,DETAIL_BATCH,query):
             connection = ((answer or {}).get('issueOrPullRequest') or {}).get('timelineItems') or {}
             nodes.update((node['id'],node) for node in connection.get('nodes') or [] if node and node.get('id'))
-            if (connection.get('pageInfo') or {}).get('hasNextPage'):
-                later.append((number,kind,types,100,connection['pageInfo']['endCursor']))
+            received[number] += len(connection.get('nodes') or [])
+            cursor = _next_cursor(connection,received[number])
+            if cursor is not None:
+                later.append((number,kind,types,100,cursor))
         wanted = later
     for data,raws in batch:
         kind = 'PullRequest' if data.get('pull_request') else 'Issue'

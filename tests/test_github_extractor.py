@@ -890,6 +890,20 @@ class LongTimelineTest(unittest.TestCase):
         self.assertEqual(len(queries), 3)   # refused, both types, then the second page of mentions only
         self.assertEqual(queries[2].count("timelineItems("), 1)
 
+    def test_a_type_cut_short_goes_on_after_its_last_cursor(self):
+        pages = []
+
+        def graphql(requester, query, variables):
+            pages.append(variables["c0"])
+            nodes = [{"id": "L1"}, {"id": "L2"}] if variables["c0"] is None else [{"id": "L3"}] if variables["c0"] == "c2" else []
+            return {"repository": {"issue": {"t0": {"totalCount": 4, "pageInfo": {"hasNextPage": False, "endCursor": f"c{len(nodes)}"},
+                                                    "nodes": nodes}}}}
+        with patch.object(get_data, "_types_of", lambda requester, kind: [("LABELED_EVENT", "LabeledEvent")]), \
+             patch.object(get_data, "_graphql", graphql):
+            found = get_data._timeline_nodes(None, "Issue", "owner", "repo", 5)
+        self.assertEqual(found, {"LabeledEvent": [{"id": "L1"}, {"id": "L2"}, {"id": "L3"}]})
+        self.assertEqual(pages, [None, "c2", "c1"])   # 3 of 4 events, and a last page without any
+
     def test_refusal_without_location_stops(self):
         def graphql(requester, query, variables):
             raise get_data._InsufficientScopes([{"type": "INSUFFICIENT_SCOPES", "message": "read:project"}])
@@ -1102,6 +1116,32 @@ class DetailsTest(unittest.TestCase):
         self.assertEqual(raws[0]["details"]["target"]["number"], 9)
         self.assertNotIn("details", raws[2])
         self.assertEqual(dict(get_data._enrichment["events_without_details"]), {"sub_issue_added": 1, "blocked_by_added": 1})
+
+    def test_a_timeline_cut_short_goes_on_after_its_last_cursor(self):
+        page = lambda nodes, more=False: {"totalCount": 3, "pageInfo": {"hasNextPage": more, "endCursor": "c" if nodes else None},
+                                          "nodes": nodes}
+        self.assertEqual(get_data._next_cursor(page([{"id": "A"}], more=True), 1), "c")
+        self.assertEqual(get_data._next_cursor(page([{"id": "A"}, {"id": "B"}]), 2), "c")   # 2 of 3 and no next page
+        self.assertIsNone(get_data._next_cursor(page([]), 2))   # a page without events ends it
+        self.assertIsNone(get_data._next_cursor(page([{"id": "A"}]), 3))
+
+        raws = [{"event": "project_v2_item_status_changed", "node_id": f"S{i}"} for i in range(3)]
+        queries = []
+
+        def grouped(requester, parts, size, query):
+            queries.append(query(parts))
+            for part in parts:
+                nodes = [{"__typename": "ProjectV2ItemStatusChangedEvent", "id": f"S{i}", "status": "Done"}
+                         for i in ((0, 1) if part[4] is None else (2,))]
+                yield part, {"issueOrPullRequest": {"timelineItems": page(nodes)}}
+        get_data._reset_enrichment()
+        types = [("PROJECT_V2_ITEM_STATUS_CHANGED_EVENT", "ProjectV2ItemStatusChangedEvent")]
+        with patch.object(get_data, "_grouped", grouped), patch.object(get_data, "_types_of", lambda requester, kind: types):
+            get_data._set_details(None, "owner", "repo", [({"number": 5}, raws)])
+        self.assertIn("timelineItems(first: 3, itemTypes: [PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]) { totalCount", queries[0])
+        self.assertIn('timelineItems(first: 100, after: "c"', queries[1])
+        self.assertEqual([raw["details"]["status_to"] for raw in raws], ["Done"] * 3)
+        self.assertEqual(dict(get_data._enrichment["events_without_details"]), {})
 
     def test_failed_addition_leaves_payloads_and_counts_as_they_were(self):
         data, raws = {"number": 5, "pull_request": {"url": "p"}}, [{"event": "connected", "node_id": "CE1"}]
