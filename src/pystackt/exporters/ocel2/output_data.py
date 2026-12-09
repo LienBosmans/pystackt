@@ -4,17 +4,13 @@ from contextlib import closing, suppress
 import duckdb
 
 from pystackt.utils import _connection
-from pystackt.exporters.ocel2.map_data import _quoted
+from pystackt.exporters.ocel2.map_data import _quoted, _literal
 
 
 def _sqlite_column_definitions(table_name:str,columns:list) -> str:
     """Returns the column definitions of an OCEL 2.0 table in SQLite, with the keys the OCEL 2.0 relational format
     declares: primary keys on events, objects and type maps, and foreign keys from every table to the event,
     object and type-map tables. `columns` is a list of (name, datatype) as stored in DuckDB."""
-
-    datatype = {name:dtype for name,dtype in columns}
-    names = [name for name,_ in columns]
-    plain = lambda name: f'{_quoted(name)} {datatype[name]}'
 
     if table_name in ('event_map_type','object_map_type'):
         return "ocel_type TEXT PRIMARY KEY, ocel_type_map TEXT NOT NULL UNIQUE"
@@ -29,19 +25,10 @@ def _sqlite_column_definitions(table_name:str,columns:list) -> str:
                 "ocel_target_id TEXT NOT NULL REFERENCES object(ocel_id), "
                 "ocel_qualifier TEXT NOT NULL, PRIMARY KEY (ocel_source_id, ocel_target_id, ocel_qualifier)")
 
-    definitions = []
-    for name in names:
-        if name == 'ocel_id' and table_name.startswith('event_'):
-            definitions.append("ocel_id TEXT PRIMARY KEY REFERENCES event(ocel_id)")
-        elif name == 'ocel_id':
-            definitions.append("ocel_id TEXT NOT NULL REFERENCES object(ocel_id)")
-        elif name == 'ocel_time':
-            definitions.append("ocel_time TIMESTAMP NOT NULL")
-        elif name == 'ocel_changed_field':
-            definitions.append("ocel_changed_field TEXT")
-        else:
-            definitions.append(plain(name))
-    return ", ".join(definitions)
+    own = {'ocel_id':("ocel_id TEXT PRIMARY KEY REFERENCES event(ocel_id)" if table_name.startswith('event_')
+                      else "ocel_id TEXT NOT NULL REFERENCES object(ocel_id)"),
+           'ocel_time':"ocel_time TIMESTAMP NOT NULL",'ocel_changed_field':"ocel_changed_field TEXT"}
+    return ", ".join(own.get(name,f'{_quoted(name)} {dtype}') for name,dtype in columns)
 
 
 def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2",sqlite_db:str="./ocel2.sqlite",con=None):
@@ -71,7 +58,7 @@ def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2
 
         # 2. Fill them from DuckDB (one transaction instead of one per table)
         with _connection(quack_db,con) as quack:
-            quack.sql(f"ATTACH '{sqlite_db.replace("'","''")}' as sqlite_db (TYPE sqlite);")
+            quack.sql(f"ATTACH {_literal(sqlite_db)} as sqlite_db (TYPE sqlite);")
             try:
                 quack.begin()
                 try:
@@ -89,12 +76,6 @@ def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2
         if declared or not existed:   # a failed declaration is rolled back and leaves an existing file as it was
             _remove_export(sqlite_db,existed,list(columns))
         raise
-
-    # 3. Check that every reference resolves
-    with closing(sqlite3.connect(sqlite_db)) as lite:
-        broken = lite.execute("PRAGMA foreign_key_check").fetchall()
-    if broken:
-        print(f"WARNING: {len(broken)} rows in {sqlite_db} reference a missing event, object or type, for example {broken[0]}.")
 
     return None
 

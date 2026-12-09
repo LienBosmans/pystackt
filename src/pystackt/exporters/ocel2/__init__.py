@@ -26,11 +26,8 @@ def export_to_ocel2(quack_db:str="./quack.duckdb",schema_in:str="main",schema_ou
     Afterwards, the tables in `schema_out` will be copied to a (new) SQLite database `sqlite_db`.
     It is recommended to always create a new SQLite database instead of re-using an existing one.
 
-    OCEL 2.0 needs a time for every event and a type for every event and object: events and objects without them are
-    left out, with the relations to them and relations without a qualifier, and a warning gives their numbers. A table of
-    `schema_in` with a row without an id, or with two rows with the same id, raises a ValueError before anything is
-    written. If writing `sqlite_db` fails, the file is removed again, or, if it existed before, the tables written
-    to it."""
+    Events and objects without the time or type that OCEL 2.0 needs are left out with a warning, a missing or repeated
+    id raises a ValueError before anything is written, and a failed write removes what it wrote."""
 
     # One connection for the whole export: a new connection per table re-reads the catalogue and writes a checkpoint
     # when it closes. Below functions include print statements, no need to add more

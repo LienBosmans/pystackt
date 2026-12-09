@@ -5,8 +5,7 @@ from contextlib import contextmanager
 @contextmanager
 def _connection(quack_db:str,con=None):
     """Yields `con` if given (an open connection that the caller closes), otherwise a new connection to `quack_db`
-    that is closed afterwards. Steps that share one connection avoid re-reading the catalogue and writing a
-    checkpoint for every step."""
+    that is closed afterwards."""
     if con is not None:
         yield con
     else:

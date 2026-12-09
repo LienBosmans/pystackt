@@ -11,7 +11,7 @@ from urllib.parse import quote, urlparse
 
 from github import Github
 from github import Auth
-from github.GithubException import GithubException, RateLimitExceededException, UnknownObjectException
+from github.GithubException import GithubException, UnknownObjectException
 from github.GithubRetry import GithubRetry
 from github.Requester import HTTPSRequestsConnectionClass, Requester
 import requests
@@ -175,7 +175,7 @@ def _with_unlisted(repo,listing,everything:bool,only_closed:bool,skipped:dict):
             if 'redirected' in str(e):
                 continue
             raise
-        # a lazy repository holds its URL as a path, a fetched one as a full address
+        # an issue transferred to another repository has that repository's address
         if (urlparse(data.get('repository_url') or '').path.lower() == urlparse(repo.url).path.lower()
                 and (data.get('state') == 'closed' or not only_closed)):
             yield issue
@@ -203,7 +203,7 @@ class _PullHeads(dict):
             try:
                 pull = next(self._pulls,None)
             except Exception as e:   # any failure ends the listing (a generator that raised gives nothing more)
-                self.error,pull = f"{type(e).__name__}: {e}"[:300],None
+                self.error,pull = _failure(e),None
             if pull is None:
                 self._pulls = None
                 return
@@ -230,18 +230,22 @@ def _get_repository_activity(repo) -> list:
     creations and deletions, with the branch head before and after and GitHub's time, oldest first, 100 per request.
     GitHub keeps these records only from some date on (for camunda/camunda-modeler, from 7 March 2023)."""
 
-    records,url,parameters = [],f"{repo.url}/activity",{"per_page":100,"direction":"asc"}
+    return [{key:record.get(key) for key in ACTIVITY_FIELDS}
+            for page in _pages(repo._requester,f"{repo.url}/activity",direction="asc") for record in page or []]
+
+
+def _pages(requester,url:str,**parameters):
+    """The pages of a REST list, PER_PAGE items per request, following the `rel="next"` links."""
+    parameters = {"per_page":PER_PAGE,**parameters}
     while url:
-        headers,page = repo._requester.requestJsonAndCheck("GET",url,parameters=parameters)
-        records.extend({key:record.get(key) for key in ACTIVITY_FIELDS} for record in (page or []))
+        headers,page = requester.requestJsonAndCheck("GET",url,parameters=parameters)
+        yield page
         url,parameters = _next_page(headers),None
-    return records
 
 
 def _next_page(headers) -> str:
-    """The `rel="next"` URL of a Link header, or None."""
-    link = (headers or {}).get("link") or (headers or {}).get("Link") or ""
-    for part in link.split(","):
+    """The `rel="next"` URL of a Link header (PyGithub gives header names in lower case), or None."""
+    for part in headers.get("link","").split(","):
         url,_,rel = part.partition(";")
         if 'rel="next"' in rel:
             return url.strip()[1:-1]
@@ -310,15 +314,11 @@ def _with_review_list(issue,events:list) -> list:
         return events
     owner,name = urlparse(issue.url).path.split('/')[2:4]
     listed = {event.raw_data.get('id') for event in events if event.raw_data.get('event') == 'reviewed'}
-    added,url,parameters = [],f"/repos/{owner}/{name}/pulls/{data['number']}/reviews",{"per_page":100}
-    while url:
-        headers,page = issue._requester.requestJsonAndCheck("GET",url,parameters=parameters)
-        added += [dict(review,event='reviewed',state=review['state'].lower(),completed_from='review_list') for review in page or []
-                  if review.get('id') not in listed and review.get('submitted_at') and review.get('state') not in (None,'PENDING')]
-        url,parameters = _next_page(headers),None
-    if not added:
-        return events
-    _enrichment['reviews_added'][data['number']] = len(added)
+    added = [dict(review,event='reviewed',state=review['state'].lower(),completed_from='review_list')
+             for page in _pages(issue._requester,f"/repos/{owner}/{name}/pulls/{data['number']}/reviews") for review in page or []
+             if review.get('id') not in listed and review.get('submitted_at') and review.get('state') not in (None,'PENDING')]
+    if added:
+        _enrichment['reviews_added'][data['number']] = len(added)
     return _insert_by_time(events,added)
 
 
@@ -432,10 +432,9 @@ def _complete_timeline(issue,events:list) -> list:
     for key,value in (('listed_by_rest_only',dict(rest_only)),('types_at_listing_limit',at_limit),('events_unavailable',unavailable)):
         if value:
             _completion[key][number] = value
-    if not added:
-        return events
-    _completion['items_completed'].append(number)
-    _completion['events_added'].update(event['event'] for event in added)
+    if added:
+        _completion['items_completed'].append(number)
+        _completion['events_added'].update(event['event'] for event in added)
     return _insert_by_time(events,added)
 
 
@@ -451,13 +450,10 @@ def _complete_commits(issue,events:list) -> list:
     requester = issue._requester
     _,pull = requester.requestJsonAndCheck("GET",f"/repos/{owner}/{name}/pulls/{number}")
     listed = {event.raw_data.get('sha') for event in events if event.raw_data.get('event') == 'committed'}
-    added,url,parameters = [],f"/repos/{owner}/{name}/compare/{pull['base']['sha']}...{pull['head']['sha']}",{"per_page":100}
-    while url:
-        headers,page = requester.requestJsonAndCheck("GET",url,parameters=parameters)
-        added += [{'event':'committed','sha':c['sha'],'html_url':c.get('html_url'),'message':c['commit'].get('message'),
-                   'author':c['commit'].get('author'),'committer':c['commit'].get('committer'),'completed_from':'compare'}
-                  for c in page.get('commits') or [] if c['sha'] not in listed]
-        url,parameters = _next_page(headers),None
+    added = [{'event':'committed','sha':c['sha'],'html_url':c.get('html_url'),'message':c['commit'].get('message'),
+              'author':c['commit'].get('author'),'committer':c['commit'].get('committer'),'completed_from':'compare'}
+             for page in _pages(requester,f"/repos/{owner}/{name}/compare/{pull['base']['sha']}...{pull['head']['sha']}")
+             for c in page.get('commits') or [] if c['sha'] not in listed]
     if len(listed) + len(added) != pull['commits']:
         _completion['commits_unmatched'][number] = {'pull_request':pull['commits'],'listed_and_added':len(listed) + len(added)}
     if not added:
@@ -592,9 +588,10 @@ def _timeline_nodes(requester,kind:str,owner:str,name:str,number:int) -> dict:
             try:
                 data = _graphql(requester,query,{'owner':owner,'name':name,'number':number,**{f'c{i}':c for i,c in cursors.items()}})
             except _InsufficientScopes as e:
-                lines = query.split('\n')
-                refused = [re.match(r't(\d+): timelineItems',lines[line - 1]) if line and 0 < line <= len(lines) else None for line in e.lines]
-                if not refused or not all(refused):
+                lines = e.query.split('\n')
+                refused = [re.match(r't(\d+): timelineItems',lines[line - 1]) if line and 0 < line <= len(lines) else None
+                           for line,_ in e.locations]
+                if not all(refused):
                     raise GraphQLError(f"GraphQL refused fields that are not event types: {e}") from e
                 _completion['types_unavailable'].update(types[int(match.group(1))][1] for match in refused)
                 found = None
@@ -618,13 +615,9 @@ def _types_of(requester,kind:str) -> list:
         data = _graphql(requester,f'''{{ union: __type(name: "{kind}TimelineItems") {{ possibleTypes {{ name fields {{ name }} }} }}
                                          enum: __type(name: "{kind}TimelineItemsItemType") {{ enumValues {{ name }} }} }}''',{})
         enum = {value['name'] for value in data['enum']['enumValues']}
-        types = []
-        for graphql_type in data['union']['possibleTypes']:
-            name,fields = graphql_type['name'],{field['name'] for field in graphql_type['fields']}
-            item_type = re.sub(r'(?<=[a-z0-9])(?=[A-Z])','_',name).upper()
-            if name not in NOT_ISSUE_EVENTS and item_type in enum and {'id','createdAt'} <= fields:
-                types.append((item_type,name))
-        _timeline_types[kind] = types
+        _timeline_types[kind] = [(_enum_name(t['name']),t['name']) for t in data['union']['possibleTypes']
+                                 if t['name'] not in NOT_ISSUE_EVENTS and _enum_name(t['name']) in enum
+                                 and {'id','createdAt'} <= {field['name'] for field in t['fields']}]
     return _timeline_types[kind]
 
 
@@ -638,11 +631,10 @@ class GraphQLError(RuntimeError):
 
 class _InsufficientScopes(Exception):
     '''GraphQL refused fields of `query` because the token lacks a scope: `locations` holds (line, column) of each
-    refused field (None where GraphQL gave no location), and `lines` its line.'''
-    def __init__(self,errors,query:str=''):
+    refused field (None where GraphQL gave no location).'''
+    def __init__(self,errors,query:str):
         self.query = query
         self.locations = [(location.get('line'),location.get('column')) for error in errors for location in error.get('locations') or [{}]]
-        self.lines = [line for line,_ in self.locations]
         super().__init__(f"token lacks a scope, fields at {self.locations}: {errors[0].get('message')}")
 
 
@@ -670,12 +662,7 @@ def _graphql(requester,query:str,variables:dict,attempts:int=5,missing_ok:bool=F
 
     failures = waits = 0
     while True:
-        try:
-            headers,body = requester.requestJsonAndCheck("POST",requester.graphql_url,input={"query":query,"variables":variables})
-        except GithubException as e:
-            if not (isinstance(e,RateLimitExceededException) or e.status == 429):   # a rate limit that GithubRetry did not wait out
-                raise
-            headers,body = e.headers or {},{'errors':[{'type':'RATE_LIMITED'}]}
+        headers,body = requester.requestJsonAndCheck("POST",requester.graphql_url,input={"query":query,"variables":variables})
         body = body or {}
         errors = body.get('errors') or []
         if any(e.get('type') == 'RATE_LIMITED' for e in errors) or Requester.isRateLimitError(body.get('message')):
@@ -700,8 +687,7 @@ def _graphql(requester,query:str,variables:dict,attempts:int=5,missing_ok:bool=F
             continue
         limit = body['data'].get('rateLimit') or {}
         if limit.get('remaining') is not None and limit['remaining'] < 100:
-            reset = datetime.fromisoformat(limit['resetAt'].replace('Z','+00:00'))
-            time.sleep(max(0,(reset - datetime.now(timezone.utc)).total_seconds()) + 5)
+            time.sleep(max(0,(_parse_time(limit['resetAt']) - datetime.now(timezone.utc)).total_seconds()) + 5)
         return body['data']
 
 
@@ -746,8 +732,7 @@ def _fetch_timeline(get_events,issue) -> _Timeline:
 
 
 # The accounts that first appear in a batch of items are looked up together, see `_register_accounts`.
-# Keys of the issue payload and of timeline events that hold accounts the mapper turns into `user` objects:
-_ISSUE_ACCOUNT_KEYS = ('user',)
+# Keys of timeline events that hold accounts the mapper turns into `user` objects (in the issue payload, `user`):
 _EVENT_ACCOUNT_KEYS = ('actor', 'user', 'assignee', 'requested_reviewer')
 
 # Profile fields the mapper reads (`_new_user_attributes`). The account summary embedded in issues and timeline
@@ -773,7 +758,7 @@ def _reset_profile_cache() -> None:
 def _register_accounts(issue_data:dict,timeline) -> None:
     '''Remembers the accounts in a fetched item for the next batch lookup (sends no request).'''
 
-    candidates = [issue_data.get(key) for key in _ISSUE_ACCOUNT_KEYS]
+    candidates = [issue_data.get('user')]
     candidates += [event.raw_data.get(key) for event in timeline for key in _EVENT_ACCOUNT_KEYS]
     # authors of the item that made a cross-reference and of the items that event details refer to (user objects)
     candidates += [((event.raw_data.get('source') or {}).get('issue') or {}).get('user') for event in timeline]
@@ -827,20 +812,11 @@ def _get_user_data(user_id,github_access_token:str):
     if profile is not None:
         return profile
 
-    g = _github_client(github_access_token)
     try:
-        user = g.get_user_by_id(user_id)
-        user_data = user.raw_data
+        return _github_client(github_access_token).get_user_by_id(user_id).raw_data
     except UnknownObjectException:
         return None
 
-    return user_data
-
-
-# ---------- what REST payloads lack, added per batch of items ----------------------------------------------------------
-# `_enrich_batch` adds to the payloads of a batch of fetched items, in place: the details of some timeline events, the
-# commands in descriptions, comments and reviews as they were first written, and the diff of each pull request. It sends
-# GraphQL queries, which count against GraphQL's own rate limit, not REST's.
 
 _enrichment = {}   # counts of what was added, see `_reset_enrichment`
 
@@ -849,7 +825,7 @@ def _reset_enrichment() -> None:
     '''Forgets the counts of a previous extraction in the same Python process.'''
     _enrichment.clear()
     _enrichment.update(reviews_added={},events_with_details=Counter(),events_without_details=Counter(),
-                       texts_edited=0,first_versions_unavailable=0,pull_requests_with_diff=0,files_capped={},
+                       texts_edited=0,first_versions_unavailable=0,files_capped={},
                        releases_without_commits=[],releases_capped={},items_without_additions={},review_lists_unavailable={},
                        refused_for_scope=[],branches_unavailable=None,releases_unavailable=None)
 
@@ -860,12 +836,10 @@ _reset_enrichment()
 def _enrich_batch(repo,batch:list) -> None:
     '''Adds to the payloads of a batch of fetched items (`[(item payload, its timeline's payloads)]`), in place, what
     GitHub's REST payloads lack: the details of some timeline events (`_set_details`), the commands in descriptions,
-    comments and reviews as they were first written (`_set_commands`) and the diff of each pull request (`_set_diffs`).
-    If adding fails, the payloads are left without any of it and the counts in `_enrichment` as they were, and the
-    error is raised.'''
+    comments and reviews as they were first written (`_set_commands`) and the diff of each pull request (`_set_diffs`),
+    with GraphQL queries, which count against GraphQL's own rate limit. If adding fails, the payloads are left without
+    any of it and the counts in `_enrichment` as they were, and the error is raised.'''
 
-    if not batch:
-        return
     requester = repo._requester
     owner,name = urlparse(repo.url).path.split('/')[2:4]
     counts = copy.deepcopy(_enrichment)
@@ -884,15 +858,16 @@ def _enrich_batch(repo,batch:list) -> None:
 
 
 def _grouped(requester,parts:list,size:int,query):
-    '''Yields (part, answer) for every part. `query(group)` gives the text of one GraphQL query for a group of at most
-    `size` parts, which asks for each part under the alias `p<i>`, i its place in the group. A group that exceeds
-    GraphQL's resource limits is asked in halves. A part that GraphQL cannot find gets None.'''
+    '''Yields (part, answer) for every part, asked for in GraphQL queries of at most `size` parts: `query(part)` gives
+    the selection of one part, which a query holds on a line of its own under the alias `p<i>`, i its place in the
+    group. A group that exceeds GraphQL's resource limits is asked in halves. A part that GraphQL cannot find gets None.'''
 
     groups = [parts[i:i + size] for i in range(0,len(parts),size)]
     while groups:
         group = groups.pop(0)
+        document = '\n'.join(['query { rateLimit { remaining resetAt }',*(f'p{i}: {query(part)}' for i,part in enumerate(group)),'}'])
         try:
-            data = _graphql(requester,query(group),{},missing_ok=True)
+            data = _graphql(requester,document,{},missing_ok=True)
         except _TooLarge:
             if len(group) == 1:
                 raise
@@ -938,8 +913,6 @@ DETAILED_EVENTS = {
     'base_ref_changed': ('BaseRefChangedEvent','previousRefName currentRefName'),
     'automatic_base_change_succeeded': ('AutomaticBaseChangeSucceededEvent','oldBase newBase'),
 }
-_ISSUE_ONLY = ('closed',)   # a pull request's closing has no closer: it is closed by its merge or by hand
-_PULL_REQUEST_ONLY = ('base_ref_changed','automatic_base_change_succeeded')
 # The item that an event refers to: REST event -> (GraphQL field, qualifier of the link)
 TARGETS = {'sub_issue_added':('subIssue','sub_issue'),'sub_issue_removed':('subIssue','sub_issue'),
            'parent_issue_added':('parent','parent'),'parent_issue_removed':('parent','parent'),
@@ -954,9 +927,8 @@ def _enum_name(graphql_type:str) -> str:
 
 def _detailed(kind:str,raw:dict) -> bool:
     '''Whether GraphQL has details for this timeline payload of an item of GraphQL type `kind`.'''
-    event = raw.get('event')
-    return (event in DETAILED_EVENTS and bool(raw.get('node_id')) and not (kind == 'PullRequest' and event in _ISSUE_ONLY)
-            and not (kind == 'Issue' and event in _PULL_REQUEST_ONLY))
+    event = raw.get('event')   # a pull request's closing has no closer: it is closed by its merge or by hand
+    return event in DETAILED_EVENTS and bool(raw.get('node_id')) and not (kind == 'PullRequest' and event == 'closed')
 
 
 def _set_details(requester,owner:str,name:str,batch:list) -> None:
@@ -979,20 +951,18 @@ def _set_details(requester,owner:str,name:str,batch:list) -> None:
                 items.append((data['number'],kind,sorted({DETAILED_EVENTS[raw['event']][0] for raw in listed}),min(100,len(listed)),None))
         return items
 
-    def query(group):
-        # one line per item, per type asked for and per fragment, so that GraphQL's location of a refused field tells
-        # what it belongs to (see `_refused_for_scope`)
+    def query(item):
+        # one line per type asked for and per fragment, so that GraphQL's location of a refused field tells what it
+        # belongs to (see `_refused_for_scope`)
+        number,kind,types,first,cursor = item
         without_project = 'project' in _enrichment['refused_for_scope']
-        parts = []
-        for i,(number,kind,types,first,cursor) in enumerate(group):
-            after = f', after: {json.dumps(cursor)}' if cursor else ''
-            fragments = '\n'.join(f'... on {t} {{ id {fields.replace(_PROJECT_FIELDS,"") if without_project else fields} }}'
-                                  for t,fields in DETAILED_EVENTS.values() if t in types)
-            item_types = ',\n'.join(map(_enum_name,types))
-            parts.append(f'p{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ issueOrPullRequest(number: {number}) {{ '
-                         f'... on {kind} {{ timelineItems(first: {first}{after}, itemTypes: [\n{item_types}\n]) {{ '
-                         f'totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ __typename\n{fragments}\n}} }} }} }} }}')
-        return 'query { rateLimit { remaining resetAt }\n' + '\n'.join(parts) + '\n}'
+        after = f', after: {json.dumps(cursor)}' if cursor else ''
+        fragments = '\n'.join(f'... on {t} {{ id {fields.replace(_PROJECT_FIELDS,"") if without_project else fields} }}'
+                              for t,fields in DETAILED_EVENTS.values() if t in types)
+        item_types = ',\n'.join(map(_enum_name,types))
+        return (f'repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ issueOrPullRequest(number: {number}) {{ '
+                f'... on {kind} {{ timelineItems(first: {first}{after}, itemTypes: [\n{item_types}\n]) {{ '
+                f'totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ __typename\n{fragments}\n}} }} }} }} }}')
 
     while True:
         try:
@@ -1036,7 +1006,7 @@ def _refused_for_scope(e:_InsufficientScopes):
             refused.add(types[text.rstrip(',')])
         else:
             return None
-    return refused or None
+    return refused
 
 
 def _detail_nodes(requester,wanted:list,query) -> dict:
@@ -1153,7 +1123,7 @@ def _set_commands(requester,batch:list) -> None:
     texts = list(_texts(batch))
     first = _first_versions(requester,[node for _,node,_,edited in texts if edited and node])
     for payload,node,now,edited in texts:
-        version = first.get(node) if edited and node else None
+        version = first.get(node)
         if version is _UNAVAILABLE:
             _enrichment['first_versions_unavailable'] += 1
             continue
@@ -1164,20 +1134,17 @@ def _set_commands(requester,batch:list) -> None:
 
 
 def _first_versions(requester,node_ids:list) -> dict:
-    '''Node id -> None when the text (a description, comment or review) was never edited, so that it is as it is now,
-    its first version from GitHub's edit history (the oldest entry, when the history holds the one made at the text's
-    creation), or _UNAVAILABLE when the history no longer holds that version or the text is gone.'''
+    '''Node id -> the first version of an edited text (a description, comment or review) from GitHub's edit history
+    (the oldest entry, when the history holds the one made at the text's creation), or _UNAVAILABLE when the history no
+    longer holds that version or the text is gone. A text never edited, which is as it is now, is left out.'''
 
-    query = lambda group: 'query { rateLimit { remaining resetAt } ' + ' '.join(
-        f'p{i}: node(id: {json.dumps(node_id)}) {{ ... on Comment {{ lastEditedAt includesCreatedEdit '
-        f'userContentEdits(last: 1) {{ nodes {{ diff }} }} }} }}' for i,node_id in enumerate(group)) + ' }'
+    query = lambda node_id: (f'node(id: {json.dumps(node_id)}) {{ ... on Comment {{ lastEditedAt includesCreatedEdit '
+                             f'userContentEdits(last: 1) {{ nodes {{ diff }} }} }} }}')
     found = {}
     for node_id,node in _grouped(requester,node_ids,TEXT_BATCH,query):
         if not node:
             found[node_id] = _UNAVAILABLE
-        elif not node.get('lastEditedAt'):
-            found[node_id] = None
-        else:
+        elif node.get('lastEditedAt'):
             edits = (node.get('userContentEdits') or {}).get('nodes') or []
             version = edits[0].get('diff') if edits and edits[0] and node.get('includesCreatedEdit') else None
             found[node_id] = _UNAVAILABLE if version is None else version
@@ -1194,17 +1161,13 @@ def _set_diffs(requester,owner:str,name:str,pulls:list) -> None:
     request, the current one of an open one. `_enrichment['files_capped']` gives the pull requests with more changed
     files than listed.'''
 
-    def query(group):
-        parts = []
-        for i,(data,cursor) in enumerate(group):
-            after = f', after: {json.dumps(cursor)}' if cursor else ''
-            parts.append(f'p{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ pullRequest(number: {data["number"]}) {{ '
-                         f'additions deletions changedFiles files(first: {100 if cursor else DIFF_FILES}{after}) {{ '
-                         f'pageInfo {{ hasNextPage endCursor }} nodes {{ path }} }} }} }}')
-        return 'query { rateLimit { remaining resetAt } ' + ' '.join(parts) + ' }'
+    def query(part):
+        data,cursor = part
+        after = f', after: {json.dumps(cursor)}' if cursor else ''
+        return (f'repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ pullRequest(number: {data["number"]}) {{ '
+                f'additions deletions changedFiles files(first: {100 if cursor else DIFF_FILES}{after}) {{ '
+                f'pageInfo {{ hasNextPage endCursor }} nodes {{ path }} }} }} }}')
 
-    for data in pulls:   # from a failed earlier attempt
-        data.pop('diff',None)
     wanted = [(data,None) for data in pulls]
     while wanted:
         later = []
@@ -1215,7 +1178,6 @@ def _set_diffs(requester,owner:str,name:str,pulls:list) -> None:
             if 'diff' not in data:
                 data['diff'] = {'additions':pull.get('additions'),'deletions':pull.get('deletions'),
                                 'changed_files':pull.get('changedFiles'),'files':[]}
-                _enrichment['pull_requests_with_diff'] += 1
             files = pull.get('files') or {}
             data['diff']['files'] += [node['path'] for node in files.get('nodes') or [] if node]
             if (files.get('pageInfo') or {}).get('hasNextPage'):
@@ -1248,11 +1210,8 @@ def _get_releases(repo,merged_since) -> list:
     (see map_data._map_releases), and the comparisons of later releases can still start from its tag.'''
 
     requester = repo._requester
-    listed,url,parameters = [],f"{repo.url}/releases",{"per_page":100}
-    while url:
-        headers,page = requester.requestJsonAndCheck("GET",url,parameters=parameters)
-        listed += [release for release in page or [] if not release.get('draft') and release.get('published_at')]
-        url,parameters = _next_page(headers),None
+    listed = [release for page in _pages(requester,f"{repo.url}/releases") for release in page or []
+              if not release.get('draft') and release.get('published_at')]
     listed.sort(key=lambda release: (release['published_at'],release['id']))
     releases,last_full,without,capped = [],None,[],{}   # stored when every comparison is read
     for i,release in enumerate(listed):
@@ -1263,14 +1222,11 @@ def _get_releases(repo,merged_since) -> list:
         commits = None
         compared = merged_since is not None and _parse_time(release['published_at']) >= merged_since
         if compared and earlier is not None:
-            commits,url,parameters = [],f"{repo.url}/compare/{quote(earlier['tag_name'],safe='')}...{quote(release['tag_name'],safe='')}",{"per_page":100}
-            ahead = 0
+            commits,ahead = [],0
             try:
-                while url:
-                    headers,page = requester.requestJsonAndCheck("GET",url,parameters=parameters)
+                for page in _pages(requester,f"{repo.url}/compare/{quote(earlier['tag_name'],safe='')}...{quote(release['tag_name'],safe='')}"):
                     commits += [commit['sha'] for commit in page.get('commits') or []]
                     ahead = max(ahead,page.get('ahead_by') or 0)
-                    url,parameters = _next_page(headers),None
             except GithubException as e:
                 if e.status not in (404,422):
                     raise

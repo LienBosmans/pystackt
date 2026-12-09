@@ -51,19 +51,13 @@ def _boolean(value):
 
 EVENT_ATTRIBUTE_DATATYPES = {'author_association': 'varchar', **{name: 'varchar' for name in EXTENDED_EVENT_ATTRIBUTES}}
 
-def _item_type(issue_data:dict) -> str:
-    '''The object type of an item of the repository: `pull_request` or `issue`. GitHub's REST API gives a pull request
-    as an issue with a `pull_request` field. The two kinds have their own lifecycles, so object-centric tools see them
-    apart.'''
-    return 'pull_request' if issue_data.get('pull_request') else 'issue'
-
-
 def _new_object_issue(issue_data:dict,object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict) -> Object:
-    '''Returns a new object of type `issue` or `pull_request` (see `_item_type`) and adds it to the objects dictionary.
+    '''Returns a new object of type `issue` or `pull_request` and adds it to the objects dictionary. GitHub's REST API
+    gives a pull request as an issue with a `pull_request` field, and the two kinds have their own lifecycles.
     Next, calls function `new_issue_attributes` to create and store its attributes.'''
 
     description = f"#{issue_data.get('number')}"
-    object_type = object_types.get(_item_type(issue_data))
+    object_type = object_types.get('pull_request' if issue_data.get('pull_request') else 'issue')
 
     new_object = Object(object_type,description)
     objects[new_object.id] = new_object
@@ -267,9 +261,7 @@ def _new_event_created(issue_data:dict,event_types:dict,events:dict,event_attrib
     new_event = Event(event_type,timestamp,description)
     events[new_event.id] = new_event
 
-    _new_event_attributes(new_event,issue_data,event_attributes,event_types,event_attribute_values)
-    for name in ('commands','via_app'):
-        _add_event_attribute(new_event,name,EXTENDED_EVENT_ATTRIBUTES[name](issue_data),event_types,event_attributes,event_attribute_values)
+    _new_event_attributes(new_event,issue_data,event_attributes,event_types,event_attribute_values,extended=('commands','via_app'))
 
     return new_event
 
@@ -320,7 +312,7 @@ def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,e
     new_event = Event(event_type,timestamp,f"{event_type_name} ({issue_object.description})")
     events[new_event.id] = new_event
 
-    _new_event_attributes(new_event,timeline_event_data,event_attributes,event_types,event_attribute_values,extended=True)
+    _new_event_attributes(new_event,timeline_event_data,event_attributes,event_types,event_attribute_values,extended=EXTENDED_EVENT_ATTRIBUTES)
 
     if return_user_data:
         return [new_event,user_data]
@@ -328,10 +320,9 @@ def _new_timeline_event(issue_object,timeline_event_data:dict,event_types:dict,e
         return new_event
 
 
-def _new_event_attributes(new_event:Event,event_data:dict,event_attributes:dict,event_types:dict,event_attribute_values:dict,extended:bool=False) -> None:
+def _new_event_attributes(new_event:Event,event_data:dict,event_attributes:dict,event_types:dict,event_attribute_values:dict,extended=()) -> None:
     """Sets the attributes of a new event and add them to the event_attribute_values dictionary.
-    With `extended=True` (timeline events, not the `created` event, whose payload holds the issue's current values),
-    the attributes in `EXTENDED_EVENT_ATTRIBUTES` are added when the event carries a value.
+    The attributes of `EXTENDED_EVENT_ATTRIBUTES` named in `extended` are added when the event carries a value.
     An extended attribute is defined for an event type only once a value occurs for that type."""
 
     attributes = [['author_association','author_association'],]     # first string is key to get attribute, second string is key to use to extract from event_data
@@ -347,14 +338,9 @@ def _new_event_attributes(new_event:Event,event_data:dict,event_attributes:dict,
             new_event_attribute_value = EventAttributeValue(new_event,event_attribute,attribute_value)
             event_attribute_values[new_event_attribute_value.id] = new_event_attribute_value
 
-    if extended:
-        for attribute_name,get_value in EXTENDED_EVENT_ATTRIBUTES.items():
-            attribute_value = get_value(event_data)
-            if attribute_value is None:
-                continue
-            event_attribute = _get_or_create_event_attribute(attribute_name,new_event.event_type_description,event_types,event_attributes)
-            new_event_attribute_value = EventAttributeValue(new_event,event_attribute,str(attribute_value))
-            event_attribute_values[new_event_attribute_value.id] = new_event_attribute_value
+    for name in extended:
+        value = EXTENDED_EVENT_ATTRIBUTES[name](event_data)
+        _add_event_attribute(new_event,name,None if value is None else str(value),event_types,event_attributes,event_attribute_values)
 
     return None
 
@@ -466,31 +452,19 @@ def _get_object_external_issue(source:dict,external_issues:dict,object_types:dic
 
     object_type = object_types.get('external_issue')
     if object_type is None:
-        object_type = ObjectType('external_issue')
-        object_types['external_issue'] = object_type
+        object_type = object_types['external_issue'] = ObjectType('external_issue')
     new_object = Object(object_type,f"external:{_source_repository(source)}#{source.get('number') or _number_from_url(url)}")
     objects[new_object.id] = new_object
     external_issues[url] = new_object
 
     timestamp = source.get('created_at') or '1970-01-01T00:00:00Z'
     for name,datatype,get_value in EXTERNAL_ISSUE_ATTRIBUTES:
-        value = get_value(source)
-        if value is None:
-            continue
-        key = f"external_issue:{name}"
-        attribute = object_attributes.get(key)
-        if attribute is None:
-            attribute = ObjectAttribute(object_type,name,datatype)
-            object_attributes[key] = attribute
-        value_row = ObjectAttributeValue(new_object,attribute,timestamp,value)
-        object_attribute_values[value_row.id] = value_row
+        _add_object_attribute(new_object,object_type,name,datatype,timestamp,get_value(source),object_attributes,object_attribute_values)
 
     author = source.get('user')
     if isinstance(author,dict) and author.get('id') is not None:
         author_object = _get_object_user(author,users,object_types,objects,object_attributes,object_attribute_values,github_access_token)
-        if author_object is not None:
-            _link_object_to_object(new_object,author_object,timestamp,'created',"created by",
-                                   {'created':_get_or_create_qualifier('created',relation_qualifiers)},object_to_object)
+        _link_object_to_object(new_object,author_object,timestamp,'created',"created by",relation_qualifiers,object_to_object)
 
     return new_object
 
@@ -615,7 +589,6 @@ def _map_pushes(issue_object:Object,records:list,forced_events:list,pending_comm
     branch's head after the update is added to `pending_commit_links`, made after all items are mapped when that commit
     is one of the extracted commits. Returns counts."""
 
-    qualifiers = {name:_get_or_create_qualifier(name,relation_qualifiers) for name in ('timeline_event','actor')}
     unmatched = list(forced_events)
     counts = {'pushed':0,'force_push_matched':0}
     for record in records:
@@ -631,13 +604,11 @@ def _map_pushes(issue_object:Object,records:list,forced_events:list,pending_comm
         payload = {'event':'pushed','created_at':record.get('timestamp'),'actor':record.get('actor'),'ref':record.get('ref'),
                    'before':record.get('before'),'after':record.get('after'),'activity_type':record.get('activity_type')}
         event = _new_timeline_event(issue_object,payload,event_types,events,event_attributes,event_attribute_values)
-        if event is None:
-            continue
-        _link_event_to_object(event,issue_object,'timeline_event','pushed',qualifiers,event_to_object)
+        _link_event_to_object(event,issue_object,'timeline_event','pushed',relation_qualifiers,event_to_object)
         if record.get('actor'):
             actor = _get_object_user(record['actor'],existing_users,object_types,objects,object_attributes,object_attribute_values,github_access_token)
             if actor is not None:
-                _link_event_to_object(event,actor,'actor','actor',qualifiers,event_to_object)
+                _link_event_to_object(event,actor,'actor','actor',relation_qualifiers,event_to_object)
         if record.get('after'):
             pending_commit_links[event.id] = (event,record['after'],'head',"branch head after the update")
         counts['pushed'] += 1
@@ -705,18 +676,6 @@ def _map_details(event:Event,raw:dict,pending_targets:dict,named:dict,object_typ
     for key,qualifier in (('target',details.get('qualifier')),('closer','closer'),('duplicate_of','duplicate_of')):
         if details.get(key) and qualifier:
             pending_targets[(event.id,qualifier)] = (event,details[key],qualifier)
-
-
-def _link_target(event:Event,target:dict,qualifier:str,repository:str,issue_objects:dict,external_issues:dict,object_types:dict,
-                 objects:dict,object_attributes:dict,object_attribute_values:dict,users:dict,relation_qualifiers:dict,
-                 event_to_object:dict,object_to_object:dict,github_access_token:str) -> None:
-    '''Links an event to the item its details refer to (`target`, in the shape of a cross-reference's source): the
-    extracted item, or else an `external_issue` object.'''
-    target_object = issue_objects.get(target.get('number')) if (_source_repository(target) or '').lower() == repository.lower() else None
-    if target_object is None:
-        target_object = _get_object_external_issue(target,external_issues,object_types,objects,object_attributes,object_attribute_values,
-                                                   users,relation_qualifiers,object_to_object,github_access_token)
-    _link_named(event,target_object,qualifier,qualifier.replace('_',' '),relation_qualifiers,event_to_object)
 
 
 def _new_pull_request_attributes(issue_object:Object,issue_data:dict,head:dict,base_changes:list,named:dict,object_types:dict,

@@ -1,17 +1,12 @@
 from pystackt.utils import _connection
 
 
-# `event_<map>` and `object_<map>` must not name a table of the format itself (`event_object`, `event_map_type`,
-# `object_object`, `object_map_type`)
-RESERVED_MAPS = ('map_type','object')
-
-
 def _type_maps(descriptions:list) -> dict:
     """Type name -> its `ocel_type_map`, which names its table (`event_<map>`, `object_<map>`): the name in lower case,
     with spaces and hyphens replaced by underscores. A name that would give the table of an earlier name in
     `descriptions`, or one of the format's own tables, gets `_2` appended (or `_3`, and so on)."""
 
-    maps,used = {},set(RESERVED_MAPS)
+    maps,used = {},{'map_type','object'}   # `event_object`, `event_map_type`, `object_object`, `object_map_type`
     for description in descriptions:
         base = description.lower().replace(' ','_').replace('-','_')
         name,number = base,1
@@ -259,18 +254,16 @@ def _get_event_type_unpivoted(schema_in:str="main",schema_out:str="ocel2") -> st
 
 
 def _get_object_type_unpivoted(schema_in:str="main",schema_out:str="ocel2") -> str:
-    """Returns a SQL string that fetches all the object type data, in unpivotted format."""
+    """Returns a SQL string that fetches all the object type data, in unpivotted format: a row per attribute value of an
+    object (at 1970-01-01 when its time is not known), and a row without a value for an object without attributes."""
 
     sql_str = """--sql
         with unpivoted_table as (
             select
                 objects.id as ocel_id,
-                case
-                    when object_attribute_values.timestamp is null then make_date(1970,1,1)::datetime -- default NULL date in ocel2
-                    else object_attribute_values.timestamp
-                end as ocel_time,
+                coalesce(object_attribute_values.timestamp, make_date(1970,1,1)::datetime) as value_time,
+                object_attribute_values.id as value_id,
                 object_attributes.description as attribute_column_name,
-                object_attributes.description as ocel_changed_field,
                 object_attribute_values.attribute_value as attribute_value,
                 object_attributes.datatype as attribute_datatype,
                 maps.ocel_type_map as ocel_type_map
@@ -294,7 +287,7 @@ def _get_object_type_unpivoted(schema_in:str="main",schema_out:str="ocel2") -> s
 
 def _get_attributes_all_types(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None) -> dict:
     """Returns {ocel_type_map: list of [attribute column, datatype]} for all event types (`is_event = True`) or
-    object types, in one pass over the unpivoted data instead of one pass per type. Columns are in alphabetical order."""
+    object types. Columns are in alphabetical order."""
 
     if is_event:
         sql_get_unpivoted_data = _get_event_type_unpivoted(schema_in,schema_out)
@@ -331,21 +324,16 @@ def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str
     map_types = _get_map_types(quack_db,schema_out,is_event,con=con)
 
     attributes_all_types = _get_attributes_all_types(is_event,quack_db,schema_in,schema_out,con=con)
-    attributes_of = lambda ocel_type: attributes_all_types.get(ocel_type,[])
 
     for ocel_type in map_types:
+        attribute_columns = attributes_all_types.get(ocel_type,[])
         if not is_event:
             # objects need an initial row each, plus change rows (see `_ocel2_object_type_table`)
-            attribute_columns = attributes_of(ocel_type)
             _ocel2_object_type_table(ocel_type,attribute_columns,quack_db,schema_in,schema_out,con=con)
             continue
 
-        table_prefix = "event_"
         sql_get_unpivoted_data = _get_event_type_unpivoted(schema_in,schema_out)
         table_columns = ['ocel_id VARCHAR','ocel_time TIMESTAMP']
-
-        table_name = table_prefix + ocel_type
-        attribute_columns = attributes_of(ocel_type)
 
         cast_columns_str = ""
         for column_name,datatype in attribute_columns:
@@ -369,11 +357,11 @@ def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str
                 on attribute_column_name
                 using first(attribute_value)
                 group by
-                    """ + ("ocel_id, ocel_time," if is_event else "ocel_id, ocel_time, ocel_changed_field,") + """--sql
+                    ocel_id, ocel_time,
             ),
             cast_attribute_columns as (
                 select
-                    """ + ("ocel_id, ocel_time," if is_event else "ocel_id, ocel_time, ocel_changed_field,") + """--sql
+                    ocel_id, ocel_time,
                     """ + cast_columns_str + """--sql
                 from
                     pivoted_table
@@ -383,59 +371,37 @@ def _ocel2_type_tables(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str
         """
 
         # Write OCEL 2.0 table
-        _create_ocel2_table(table_name,table_columns,sql_query,quack_db,schema_out,con=con)
+        _create_ocel2_table("event_" + ocel_type,table_columns,sql_query,quack_db,schema_out,con=con)
 
     return None
 
 
 def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
-    """Creates the OCEL 2.0 `object_<type>` table for one object type.
-
-    OCEL 2.0 expects one *initial* row per object, with `ocel_changed_field` NULL, that holds the initial
-    attribute values. Later rows record changes, with `ocel_changed_field` naming the changed attribute.
-    The initial row is timed at the earliest attribute timestamp of the object (1970-01-01 when no timestamp is known)
-    and holds the first value of every attribute set at that time. An attribute first set later gets a change row at
-    that time, and a change row is written for every later value that differs from the previous value of the same
-    attribute, so that no value is shown before it was set. Objects without attributes still get an
-    initial row, so that every object exists for tools that build objects from these rows (for example PM4Py)."""
+    """Creates the OCEL 2.0 `object_<type>` table for one object type: one initial row per object (`ocel_changed_field`
+    NULL), timed at its earliest attribute value and holding the first value of every attribute set at that time,
+    which tools such as PM4Py build objects from (also for an object without attributes), and a change row for every
+    attribute first set later and every later value that differs from the one before, so that no value is shown
+    before it was set."""
 
     initial_columns = ""
     change_columns = ""
     for column_name,datatype in attribute_columns:
-        initial_columns += (f",\n                max(case when attribute_name = {_literal(column_name)} and value_rank = 1 "
+        initial_columns += (f",\n                max(case when attribute_column_name = {_literal(column_name)} and value_rank = 1 "
                             f"and value_time = object_time then attribute_value end)::{datatype} as {_quoted(column_name)}")
-        change_columns += f",\n                (case when attribute_name = {_literal(column_name)} then attribute_value end)::{datatype} as {_quoted(column_name)}"
+        change_columns += f",\n                (case when attribute_column_name = {_literal(column_name)} then attribute_value end)::{datatype} as {_quoted(column_name)}"
 
     sql_query = """--sql
-        with object_values as (
-            select
-                objects.id as ocel_id,
-                coalesce(object_attribute_values.timestamp, make_date(1970,1,1)::datetime) as value_time,
-                object_attribute_values.id as value_id,
-                object_attributes.description as attribute_name,
-                object_attribute_values.attribute_value as attribute_value
-            from
-                """ + f"{schema_in}.objects as objects" + """--sql
-                inner join """ + f"{schema_in}.object_types as object_types" + """--sql
-                    on objects.object_type_id = object_types.id
-                inner join """ + f"{schema_out}.object_map_type as maps" + """--sql
-                    on maps.ocel_type = object_types.description
-                left join """ + f"{schema_in}.object_attribute_values as object_attribute_values" + """--sql
-                    on objects.id = object_attribute_values.object_id
-                left join """ + f"{schema_in}.object_attributes as object_attributes" + """--sql
-                    on object_attributes.id = object_attribute_values.object_attribute_id
-            where
-                """ + f"maps.ocel_type_map = {_literal(ocel_type)}" + """--sql
-        ),
-        ranked_values as (
+        with ranked_values as (
             select
                 *,
-                row_number() over (partition by ocel_id, attribute_name order by value_time, value_id) as value_rank,
-                lag(attribute_value) over (partition by ocel_id, attribute_name order by value_time, value_id) as previous_value,
-                coalesce(min(case when attribute_name is not null then value_time end) over (partition by ocel_id),
+                row_number() over (partition by ocel_id, attribute_column_name order by value_time, value_id) as value_rank,
+                lag(attribute_value) over (partition by ocel_id, attribute_column_name order by value_time, value_id) as previous_value,
+                coalesce(min(case when attribute_column_name is not null then value_time end) over (partition by ocel_id),
                          make_date(1970,1,1)::datetime) as object_time
             from
-                object_values
+                """ + f"({_get_object_type_unpivoted(schema_in,schema_out)})" + """--sql
+            where
+                """ + f"ocel_type_map = {_literal(ocel_type)}" + """--sql
         ),
         initial_rows as (
             select
@@ -451,11 +417,11 @@ def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="
             select
                 ocel_id,
                 value_time as ocel_time,
-                attribute_name as ocel_changed_field""" + change_columns + """
+                attribute_column_name as ocel_changed_field""" + change_columns + """
             from
                 ranked_values
             where
-                attribute_name is not null
+                attribute_column_name is not null
                 and (value_rank > 1 or value_time > object_time)
                 and attribute_value is distinct from previous_value
         )

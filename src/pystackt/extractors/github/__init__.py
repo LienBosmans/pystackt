@@ -60,9 +60,8 @@ from pystackt.extractors.github.map_data import (  # maps the data extracted via
     _while_open,
     _map_pushes,
     _parse_time,
-    _get_or_create_qualifier,
+    _link_named,
     _map_details,
-    _link_target,
     _new_pull_request_attributes,
     _map_releases,
     _time_at_first_use
@@ -82,53 +81,15 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     Uses Github access token to extract event data related from issues in specified GitHub repository (`repo_owner`/`repo_name`),
     and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed
     (or, with `only_closed=False`, the most recent issues in any state). If max_issues is None, all issues are returned.
-    Issues that the listing skips (GitHub's listing leaves out a few) are requested by number. Progress updates will be
-    printed every 1% progress and every 5 minutes.
+    Progress updates will be printed every 1% progress and every 5 minutes. The log is also saved every
+    `save_after_num_issues` items, without what is added after the last item (the links between items, the release
+    events, the commit links and the times of first use).
 
-    Issues and pull requests are objects of the types `issue` and `pull_request`, as they have their own lifecycles.
-    Besides `author_association`, events keep label names, review states, commit ids, state reasons, milestone titles
-    and the titles before and after a rename (see `EXTENDED_EVENT_ATTRIBUTES`). A review keeps the state it was
-    submitted with, also when it was dismissed later. An issue's title gets its dated history (the title at opening, then
-    every rename). A commit is one object, also when it appears in several pull requests. Every `cross-referenced` event is
-    linked to the issue or pull request that made the reference: an extracted `issue` or `pull_request`, or else an
-    `external_issue` object (another repository, or not extracted). A `referenced` event is linked (qualifier `commit`) to the commit that
-    made the reference when that commit is extracted. A `line-commented` or `commit-commented` record gives one event per
-    comment. An issue is stored completely or not at all: if mapping fails halfway, everything created for it is removed
-    again.
-
-    GitHub lists at most 310 issue events per item (comments, reviews and cross-references are listed in full).
-    The timeline of an item with at least 200 listed issue events is completed with the later events, found through
-    GraphQL and taken from REST by id (see `_complete_timeline`). Project (V2) events need the token scope read:project.
-    The timeline lists at most 250 commits of a pull request, and a pull request with 250 gets the others from the
-    comparison of its base and head (see `_complete_commits`).
-    GitHub has no `closed` event for a few closed items: such an item gets one at its closing time, without an actor and
-    with the attribute `inferred_from` set to `closed_at` (see `_with_closing`).
-    A pull request also gets the reviews that only its review list has (see `_with_review_list`).
-
-    What REST payloads lack is added from GraphQL (see `_enrich_batch`): the details of some events (a board's project,
-    status and automation, the other item of links between items, the pull request that closed an issue, issue types,
-    a changed target branch), linked or kept as attributes (see `_map_details`), the commands (lines such as `/lgtm`) of
-    descriptions, comments and reviews as first written (attribute `commands`), and each pull request's diff at
-    extraction (see `_new_pull_request_attributes`, with its branches from the pull request listing). The GitHub App
-    through which an event was made is kept (`via_app`). A merged pull request gets a `released` event at the
-    publication of the first full release published since the merge that contains its merge commit, and a
-    `prereleased` event at the first such prerelease, if one came earlier (see `_get_releases` and `_map_releases`).
-    An item for which the additions fail is mapped without them and listed in the summary's `enrichment`
-    (`items_without_additions`, see `_enrich_fetched`), and so is an item whose timeline completion or review list
-    fails (`completed_timelines.items_not_completed`, `enrichment.review_lists_unavailable`).
-
-    `push_records` (default False) adds the updates of every pull request's branch from the repository's activity
-    record (`GET /repos/{owner}/{repo}/activity`), with GitHub's time: `pushed` events with the branch heads before and
-    after, linked to the pull request, the account and the commit at the head. Git dates of commits do not say when a
-    commit reached GitHub, and these records do. GitHub keeps them only from some date on and only for branches of the
-    repository itself (not forks): pull requests outside that coverage get no `pushed` events. Updates made while the
-    pull request was closed are left out. It costs one request per 100 pull requests and one per 100 records of the list.
-
-    After the last item, a link whose lookup fails is left out and listed in `links_unresolved`, a failed release
-    listing leaves the merges without release events (`enrichment.releases_unavailable`), and the log is stored even
-    if a later step fails, before the error is raised. An intermediate save (every `save_after_num_issues` items)
-    lacks what is added after the last item: the links to items of the repository, the release events, the commit
-    links and the times of first use.
+    Issues and pull requests are objects of their own types. Their timelines are completed past GitHub's listing limits,
+    with the reviews that only the review list has, and with what GraphQL adds: event details, command lines as first
+    written, the GitHub App behind an event, each pull request's branches and diff, and release events. `push_records`
+    adds the updates of pull request branches from the repository's activity record. The documentation of
+    `get_github_log` lists every object, event, attribute and qualifier, and what GitHub cannot give.
 
     Returns a summary: the issues skipped because of an error (number -> message), the push record counts, the
     completed timelines (`completed_timelines`), the releases (`releases`), the counts of what GraphQL and the review
@@ -217,6 +178,13 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                       object_types,object_attributes,relation_qualifiers,issue_objects,external_issues,pending_references,
                       pending_commit_links,existing_commits,pending_targets,named,merges]
 
+    def item_or_external(source):
+        # the item that a cross-reference or event details refer to: the extracted item, or else an external_issue object
+        same = (_source_repository(source) or '').lower() == repository.lower()
+        found = issue_objects.get(source.get('number') or _number_from_url(source.get('html_url'))) if same else None
+        return found if found is not None else _get_object_external_issue(source,external_issues,object_types,objects,
+            object_attributes,object_attribute_values,existing_users,relation_qualifiers,object_to_object,GITHUB_ACCESS_TOKEN)
+
     print_counter = 0
     perc_done = 0
     seconds_done = 0
@@ -285,10 +253,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                             # the referencing item may be extracted later (items are processed newest first)
                             pending_references[new_event.id] = (new_event,issue_object,source)
                         else:
-                            source_object = _get_object_external_issue(source,external_issues,object_types,objects,object_attributes,
-                                                                       object_attribute_values,existing_users,relation_qualifiers,
-                                                                       object_to_object,GITHUB_ACCESS_TOKEN)
-                            _link_cross_reference(new_event,issue_object,source_object,relation_qualifiers,event_to_object,object_to_object)
+                            _link_cross_reference(new_event,issue_object,item_or_external(source),relation_qualifiers,
+                                                  event_to_object,object_to_object)
 
                     if new_event.event_type_description == "committed":
                         # create new commit object
@@ -321,8 +287,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                                     # remove "assignee" link between "issue" and "user"
                                     _link_object_to_object(issue_object,event_user_object,new_event.timestamp,key,None,relation_qualifiers,object_to_object)
         
-            if renames:
-                _apply_title_history(issue_object,renames,object_attributes,object_attribute_values)
+            _apply_title_history(issue_object,renames,object_attributes,object_attribute_values)
             if issue_object.object_type_description == 'pull_request':
                 heads.read_down_to(issue_number)
                 _new_pull_request_attributes(issue_object,issue_data,heads.get(issue_number) or {},base_changes,named,object_types,
@@ -393,26 +358,13 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     # `links_unresolved`, or the releases), and everything mapped is stored even if something else fails.
     summary['links_unresolved'] = {}
     try:
-        # cross-references made by items of this repository: link to the extracted item, or to an external_issue object
-        def link_reference(new_event,issue_object,source):
-            number = source.get('number') or _number_from_url(source.get('html_url'))
-            source_object = issue_objects.get(number)
-            if source_object is None:
-                source_object = _get_object_external_issue(source,external_issues,object_types,objects,object_attributes,
-                                                           object_attribute_values,existing_users,relation_qualifiers,
-                                                           object_to_object,GITHUB_ACCESS_TOKEN)
-            _link_cross_reference(new_event,issue_object,source_object,relation_qualifiers,event_to_object,object_to_object)
-
+        # cross-references made by items of this repository, and the items that event details refer to
         for new_event,issue_object,source in pending_references.values():
-            _or_listed(growing_tables,summary['links_unresolved'],f"{new_event.id} source",
-                       link_reference,new_event,issue_object,source)
-
-        # the items that event details refer to: the extracted item, or an external_issue object
+            _or_listed(growing_tables,summary['links_unresolved'],f"{new_event.id} source",lambda: _link_cross_reference(
+                new_event,issue_object,item_or_external(source),relation_qualifiers,event_to_object,object_to_object))
         for new_event,target,qualifier in pending_targets.values():
-            _or_listed(growing_tables,summary['links_unresolved'],f"{new_event.id} {qualifier}",
-                       _link_target,new_event,target,qualifier,repository,issue_objects,external_issues,object_types,objects,
-                       object_attributes,object_attribute_values,existing_users,relation_qualifiers,event_to_object,
-                       object_to_object,GITHUB_ACCESS_TOKEN)
+            _or_listed(growing_tables,summary['links_unresolved'],f"{new_event.id} {qualifier}",lambda: _link_named(
+                new_event,item_or_external(target),qualifier,qualifier.replace('_',' '),relation_qualifiers,event_to_object))
 
         # merged pull requests get the first release that contains their merge commit, of the releases published since
         # the earliest merge (see `_get_releases`)
@@ -432,8 +384,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
         for new_event,sha,qualifier,description in pending_commit_links.values():
             commit_object = existing_commits.get(sha)
             if commit_object is not None:
-                _get_or_create_qualifier(qualifier,relation_qualifiers)
-                _link_event_to_object(new_event,commit_object,qualifier,description,relation_qualifiers,event_to_object)
+                _link_named(new_event,commit_object,qualifier,description,relation_qualifiers,event_to_object)
         if push_records:
             print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Push records: {summary['push_records']['pushed']} pushed events, "
                   f"{summary['push_records']['force_push_matched']} force-pushes matched to the timeline's head_ref_force_pushed events.")
@@ -516,16 +467,14 @@ def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_a
                     ['event_to_object_attribute_value',event_to_object_attribute_value],
                     ]
     
-    _clear_schema(quack_db,schema)
-
     # One connection for the whole save. Re-opening the file for every table can fail on Windows when another
     # process (for example a virus scanner) briefly holds the file that was just closed.
     with duckdb.connect(quack_db) as con:
+        _clear_schema(quack_db,schema,con=con)
         for tbl in tables_to_store:
             _dataframe_to_persistent_duckdb(
                 df_records=_extract_dataframe(tbl[1]),
                 table_name=tbl[0],
-                duckdb_file_name=quack_db,
                 schema_name=schema,
                 con=con
                 )
@@ -537,15 +486,15 @@ def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_a
 LOOKAHEAD = 100
 
 
-def _issues_with_timelines(issues,repo,lookahead:int=LOOKAHEAD):
-    """Yields `(issue_data, timeline)` in listing order. The timelines of the next `lookahead` items are
+def _issues_with_timelines(issues,repo):
+    """Yields `(issue_data, timeline)` in listing order. The timelines of the next LOOKAHEAD items are
     fetched first, one request at a time, what their REST payloads lack is added (see `_enrich_fetched`), and their
     accounts are registered for a batch lookup of their profiles (see `_get_user_data`). Mapping, and therefore every
     id, follows the listing order."""
 
     iterator = iter(issues)
     while True:
-        batch = list(itertools.islice(iterator,lookahead))
+        batch = list(itertools.islice(iterator,LOOKAHEAD))
         if not batch:
             return
         batch_data = [_get_issue_data(issue) for issue in batch]
@@ -569,8 +518,7 @@ def _enrich_fetched(repo,fetched:list) -> None:
         return [(issue_data,[event.raw_data for event in timeline.received()]) for issue_data,timeline in items]
 
     try:
-        _enrich_batch(repo,payloads(fetched))
-        return
+        return _enrich_batch(repo,payloads(fetched))
     except Exception:
         pass
     for place,(issue_data,timeline) in enumerate(fetched):
@@ -606,13 +554,13 @@ def _undo_partial_issue(growing_tables:list,table_sizes:list) -> None:
     return None
 
 
-def _or_listed(growing_tables:list,failures:dict,key:str,action,*arguments) -> None:
-    """Runs `action(*arguments)`. If it fails with an error of GitHub, of the network or of GraphQL, what it added is
+def _or_listed(growing_tables:list,failures:dict,key:str,action) -> None:
+    """Runs `action()`. If it fails with an error of GitHub, of the network or of GraphQL, what it added is
     removed again (see `_undo_partial_issue`) and `failures[key]` gives the error."""
 
     table_sizes = [len(table) for table in growing_tables]
     try:
-        action(*arguments)
+        action()
     except ADDITION_ERRORS as e:
         _undo_partial_issue(growing_tables,table_sizes)
         failures[key] = _failure(e)
