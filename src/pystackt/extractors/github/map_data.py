@@ -1,6 +1,5 @@
 from pystackt.extractors.github.class_definitions import *
-from pystackt.extractors.github.get_data import _get_user_data
-from datetime import datetime
+from pystackt.extractors.github.get_data import _get_user_data, _parse_time
 import json
 
 
@@ -554,7 +553,7 @@ def _assign_pushes(pull_heads:dict,activity:list,repository:str) -> dict:
         by_ref.setdefault(record.get('ref'),[]).append((_parse_time(record['timestamp']),record))
     pulls_by_ref = {}   # every pull request from a branch of the repository: their closings bound later windows
     for number,head in pull_heads.items():
-        if head.get('head_repo') == repository and head.get('head_ref') and head.get('created_at'):
+        if (head.get('head_repo') or '').lower() == repository.lower() and head.get('head_ref') and head.get('created_at'):
             pulls_by_ref.setdefault(f"refs/heads/{head['head_ref']}",[]).append(number)
 
     pushes = {}
@@ -593,10 +592,6 @@ def _while_open(records:list,state_changes:list) -> list:
             last = change
         return last != 'closed'
     return [r for r in records if is_open(_parse_time(r['timestamp']))]
-
-
-def _parse_time(timestamp:str) -> datetime:
-    return datetime.fromisoformat(timestamp.replace('Z','+00:00'))
 
 
 def _add_event_attribute(event:Event,name:str,value,event_types:dict,event_attributes:dict,event_attribute_values:dict) -> None:
@@ -776,30 +771,28 @@ def _time_at_first_use(named:dict,events:dict,event_to_object:dict,object_to_obj
 def _map_releases(releases:list,merges:dict,named:dict,event_types:dict,events:dict,event_attributes:dict,event_attribute_values:dict,
                   object_types:dict,objects:dict,object_attributes:dict,object_attribute_values:dict,relation_qualifiers:dict,
                   event_to_object:dict) -> dict:
-    '''Adds events for every merged pull request whose merge commit is in a release (see get_data._get_releases):
-    `released` at the publication of the first full release that contains it, and `prereleased` at the publication of
-    the first release that contains it when that is a prerelease (published before that full release), each linked to
-    the pull request and to a `release` object (key its tag, with its tag, address and whether it is a prerelease,
-    qualifier `release`). `merges`: pull request id -> (pull request object, merge commit SHA, time of the merge). Two
-    pull requests can have the same merge commit, when the commits of one were already in the base, and each gets its
-    events. A release published before the merge (its tag moved later) gives the pull request no event of its kind.
-    Returns counts.'''
+    '''Adds events for every merged pull request whose merge commit is in a release published at or after the merge (see
+    get_data._get_releases): `released` at the publication of the first such full release that contains it, and
+    `prereleased` at the publication of the first such release that contains it when that is a prerelease (published
+    before that full release), each linked to the pull request and to a `release` object (key its tag, with its tag,
+    address and whether it is a prerelease, qualifier `release`). `merges`: pull request id -> (pull request object,
+    merge commit SHA, time of the merge). Two pull requests can have the same merge commit, when the commits of one were
+    already in the base, and each gets its events. A release published before the merge that lists it (its tag moved
+    later) is passed over and counted in `published_before_the_merge`. Returns counts.'''
 
-    first,first_full = {},{}
+    listing = {}   # sha -> the releases that list it, oldest first
     for release in releases:
         for sha in release['commits'] or []:
-            first.setdefault(sha,release)
-            if not release['prerelease']:
-                first_full.setdefault(sha,release)
+            listing.setdefault(sha,[]).append(release)
     _get_or_create_qualifier('release',relation_qualifiers)
     counts = {'released':0,'prereleased':0,'published_before_the_merge':0}
     for pull_object,sha,merged_at in merges.values():
-        earliest = first.get(sha)
-        for event_type,release in (('prereleased',earliest if earliest and earliest['prerelease'] else None),('released',first_full.get(sha))):
+        after_merge = [release for release in listing.get(sha,[]) if _parse_time(release['published_at']) >= _parse_time(merged_at)]
+        counts['published_before_the_merge'] += len(after_merge) < len(listing.get(sha,[]))
+        earliest = after_merge[0] if after_merge else None
+        first_full = next((release for release in after_merge if not release['prerelease']),None)
+        for event_type,release in (('prereleased',earliest if earliest and earliest['prerelease'] else None),('released',first_full)):
             if release is None:
-                continue
-            if _parse_time(release['published_at']) < _parse_time(merged_at):
-                counts['published_before_the_merge'] += 1
                 continue
             event = _new_timeline_event(pull_object,{'event':event_type,'created_at':release['published_at']},event_types,events,event_attributes,event_attribute_values)
             release_object = _get_object_named('release',release['tag_name'],[('tag','varchar',release['tag_name']),('url','varchar',release.get('html_url')),

@@ -80,8 +80,8 @@ class _RepeatingConnection(HTTPSRequestsConnectionClass):
 def _github_client(github_access_token:str) -> Github:
     '''Returns one PyGithub client per access token. Re-using the client avoids setting up a new
     connection for every user lookup and keeps a single view of the rate limit.
-    The client is lazy: `get_repo` returns the repository without fetching it (`GET /repos/{owner}/{repo}`),
-    because only its URL is used. A user profile is still fetched when its `raw_data` is read.'''
+    The client is lazy from PyGithub 2.9 on (earlier versions fetch every object when it is made): an object is fetched
+    when a value that its listing payload lacks is read.'''
 
     auth = Auth.Token(github_access_token)
     client = Github(auth=auth, per_page=PER_PAGE, seconds_between_requests=SECONDS_BETWEEN_REQUESTS, lazy=True,
@@ -93,14 +93,15 @@ def _github_client(github_access_token:str) -> Github:
 
 
 def _connect_to_github_repo(github_access_token:str,repo_owner:str,repo_name:str):
-    '''Creates a connection to a Github repository defined by repo_owner/repo_name,
-    using the github_access_token. The repository is not fetched: a wrong name or a missing permission
-    shows up as a 404 on the first issue listing request instead.'''
+    '''Creates a connection to a Github repository defined by repo_owner/repo_name, using the github_access_token.
+    The repository is fetched here (PyGithub 2.9 and later would wait until a value that the name does not give is
+    read), so that a wrong name or a missing permission is a 404 at once, and its address and full name are GitHub's:
+    those of a renamed repository too, and in GitHub's case. PyGithub follows GitHub's redirect from a former name
+    without the query string, so a listing at the former address would lose its parameters (`state=closed` among
+    them).'''
 
     g = _github_client(github_access_token)
-    repo = g.get_repo(f"{repo_owner}/{repo_name}")
-
-    return repo
+    return g.get_repo(f"{repo_owner}/{repo_name}").complete()
 
 def _get_issues(repo,max_issues:int=10,only_closed:bool=True,skipped:dict=None):
     '''Get the last (order by creation date) `num_issues` issues from
@@ -115,7 +116,10 @@ def _get_issues(repo,max_issues:int=10,only_closed:bool=True,skipped:dict=None):
 
     issues = repo.get_issues(state=state , sort='created', direction='desc')
     # num_issues = issues.totalCount    # bug in PyGithub, totalCount returns 0
-    estimated_num_issues = int(issues[0].number) # works because sorted desc
+    try:
+        estimated_num_issues = int(issues[0].number) # works because sorted desc
+    except IndexError:   # a repository without (closed) issues
+        return iter(()),0
 
     if max_issues is not None:
         issues = issues[:max_issues]
@@ -132,9 +136,11 @@ def _with_unlisted(repo,listing,everything:bool,only_closed:bool,skipped:dict):
     page comes again on the next page, while an issue deleted in the meantime moves them up and one is not listed.
     GitHub's listing also leaves out a few issues that `GET /issues/{number}` returns. Every number below the newest
     listed one (or, for a partial listing, between the oldest and the newest) that the listing did not return is
-    requested once. With `only_closed`, these include the open issues, which are then passed over. Numbers without an
-    issue of this repository are passed over too: deleted issues (404, 410), discussions (404) and issues transferred
-    to another repository. For a transferred issue GitHub answers with a redirect: PyGithub follows one to a full
+    requested once. With `only_closed`, the open issues are not wanted, and their numbers are read from the listing of
+    open issues instead (100 per request, down to the oldest number of the range): only an open issue that this
+    listing misses, or every one if it fails, is requested and then passed over. Numbers without an issue of this
+    repository are passed over too: deleted issues (404, 410), discussions (404) and issues transferred to another
+    repository. For a transferred issue GitHub answers with a redirect: PyGithub follows one to a full
     address, and the repository check below passes the issue over, but refuses one to a relative location with a
     RuntimeError. A number that fails otherwise goes into `skipped` (number: message), as a skipped issue does.'''
 
@@ -146,11 +152,20 @@ def _with_unlisted(repo,listing,everything:bool,only_closed:bool,skipped:dict):
         yield issue
     if not seen:
         return
-    for number in range(max(seen) - 1, 0 if everything else min(seen), -1):
+    newest,bottom = max(seen),(0 if everything else min(seen))
+    if only_closed:
+        try:
+            for issue in repo.get_issues(state='open',sort='created',direction='desc'):
+                if issue.number <= bottom:
+                    break
+                seen.add(issue.number)
+        except (GithubException,requests.exceptions.RequestException):
+            pass
+    for number in range(newest - 1, bottom, -1):
         if number in seen:
             continue
-        issue = repo.get_issue(number)
         try:
+            issue = repo.get_issue(number)   # PyGithub before 2.9 sends the request here, later versions at `raw_data`
             data = issue.raw_data
         except GithubException as e:
             if e.status not in (404, 410):
@@ -165,22 +180,46 @@ def _with_unlisted(repo,listing,everything:bool,only_closed:bool,skipped:dict):
                 and (data.get('state') == 'closed' or not only_closed)):
             yield issue
 
-def _get_pull_heads(repo) -> dict:
+class _PullHeads(dict):
     """Pull request number -> head branch, head repository, target branch, whether the head is in a fork, opening and
     closing time, from the pull request listing (one request per 100 pull requests, since the listing payload is read
     instead of one request per pull request). The head repository is missing when the fork was deleted, while the head's
-    label (`owner:branch`) stays, so a fork is told by the label's owner, which differs from the target's."""
+    label (`owner:branch`) stays, so a fork is told by the label's owner, which differs from the target's.
 
-    heads = {}
-    for pull in repo.get_pulls(state="all",sort="created",direction="asc"):
-        data = _get_issue_data(pull)
-        head,base = data.get("head") or {},data.get("base") or {}
-        owner = lambda side: (side.get("label") or "").partition(":")[0] or None
-        heads[data["number"]] = {"head_ref":head.get("ref"),"head_repo":(head.get("repo") or {}).get("full_name"),
-                                 "base_ref":base.get("ref"),
-                                 "from_fork":owner(head) != owner(base) if owner(head) and owner(base) else None,
-                                 "created_at":data.get("created_at"),"closed_at":data.get("closed_at")}
-    return heads
+    The listing is read newest first and only as far as asked: `read_down_to(number)` reads until it has passed
+    `number`, and `read_down_to(0)` reads it all. Items are mapped newest first, so an extraction of the newest items
+    reads only the pages that hold them. A pull request opened while the listing is read moves the others down, so
+    that one can come twice. If the listing fails (for example a token without access to pull requests), the pull
+    requests that it has not given get no branches, and `error` holds the message."""
+
+    def __init__(self,repo):
+        super().__init__()
+        self._pulls = iter(repo.get_pulls(state="all",sort="created",direction="desc"))
+        self._lowest = None
+        self.error = None
+
+    def read_down_to(self,number:int) -> None:
+        while self._pulls is not None and (self._lowest is None or self._lowest > number):
+            try:
+                pull = next(self._pulls,None)
+            except Exception as e:   # any failure ends the listing (a generator that raised gives nothing more)
+                self.error,pull = f"{type(e).__name__}: {e}"[:300],None
+            if pull is None:
+                self._pulls = None
+                return
+            data = _get_issue_data(pull)
+            head,base = data.get("head") or {},data.get("base") or {}
+            owner = lambda side: (side.get("label") or "").partition(":")[0] or None
+            self[data["number"]] = {"head_ref":head.get("ref"),"head_repo":(head.get("repo") or {}).get("full_name"),
+                                    "base_ref":base.get("ref"),
+                                    "from_fork":owner(head) != owner(base) if owner(head) and owner(base) else None,
+                                    "created_at":data.get("created_at"),"closed_at":data.get("closed_at")}
+            self._lowest = data["number"] if self._lowest is None else min(self._lowest,data["number"])
+
+
+def _get_pull_heads(repo) -> _PullHeads:
+    """The branches of the repository's pull requests, read from the listing as far as asked (see `_PullHeads`)."""
+    return _PullHeads(repo)
 
 
 ACTIVITY_FIELDS = ("id","timestamp","activity_type","ref","before","after","actor")
@@ -209,6 +248,10 @@ def _next_page(headers) -> str:
     return None
 
 
+def _parse_time(timestamp:str) -> datetime:
+    return datetime.fromisoformat(timestamp.replace('Z','+00:00'))
+
+
 def _get_issue_data(issue) -> dict:
     '''Returns the issue data as delivered by the issue listing.
     For an issue that comes from a listing, `issue.raw_data` first sends `GET /issues/{number}` to "complete"
@@ -225,14 +268,34 @@ def _get_events(issue) -> list:
     '''The item's timeline: GitHub's REST timeline, completed through GraphQL when it may have reached GitHub's limit
     on listed issue events (see `_complete_timeline`), from the comparison of base and head when it lists 250 commits
     (see `_complete_commits`) and from the review list (see `_with_review_list`), and with a closing that GitHub lacks
-    (see `_with_closing`).'''
+    (see `_with_closing`). An error of the REST timeline is raised, so that the item is skipped. An addition that fails
+    (see `_optional`) is left out, and the item is listed in `_completion['items_not_completed']` or
+    `_enrichment['review_lists_unavailable']`.'''
 
     events = list(_one_event_per_comment(issue.get_timeline()))
     if sum(event.raw_data.get('event') not in LISTED_IN_FULL for event in events) >= COMPLETE_FROM:
-        events = _complete_timeline(issue,events)
+        events = _optional(_complete_timeline,issue,events,_completion,'items_not_completed')
     if sum(event.raw_data.get('event') == 'committed' for event in events) >= COMMITS_LISTED:
-        events = _complete_commits(issue,events)
-    return _with_closing(_get_issue_data(issue),_with_review_list(issue,events))
+        events = _optional(_complete_commits,issue,events,_completion,'items_not_completed')
+    events = _optional(_with_review_list,issue,events,_enrichment,'review_lists_unavailable')
+    return _with_closing(_get_issue_data(issue),events)
+
+
+def _failure(e:Exception) -> str:
+    return f"{type(e).__name__}: {e}"[:300]
+
+
+def _optional(step,issue,events:list,counts:dict,failures:str) -> list:
+    '''`step(issue, events)`, or `events` as they were when it fails with an error of GitHub, of the network or of
+    GraphQL (after the repeats, see RETRY_BACKOFF), and then `counts[failures]` (`counts` is `_completion` or
+    `_enrichment`) gives the error for the item. Each step changes its counts only when it succeeds. Other errors, such
+    as a fault in the code, are raised.'''
+
+    try:
+        return step(issue,events)
+    except ADDITION_ERRORS as e:
+        counts[failures][_get_issue_data(issue)['number']] = _failure(e)
+        return events
 
 
 def _with_review_list(issue,events:list) -> list:
@@ -323,7 +386,7 @@ def _reset_completion() -> None:
     _completion.clear()
     _completion.update(items_checked=0,items_completed=[],events_added=Counter(),types_at_listing_limit={},
                        listed_by_rest_only={},events_unavailable={},types_unavailable=set(),commits_added={},
-                       commits_unmatched={})
+                       commits_unmatched={},items_not_completed={})
 
 
 _reset_completion()
@@ -344,19 +407,16 @@ def _complete_timeline(issue,events:list) -> list:
     kind = 'PullRequest' if data.get('pull_request') else 'Issue'
     owner,name = urlparse(issue.url).path.split('/')[2:4]
     requester = issue._requester
-    _completion['items_checked'] += 1
 
     nodes = _timeline_nodes(requester,kind,owner,name,number)
     listed = {event.raw_data['node_id']:event.raw_data for event in events if event.raw_data.get('node_id')}
     in_graphql = {node['id'] for typed in nodes.values() for node in typed}
     rest_only = Counter(event.raw_data['event'] for event in events
                         if event.raw_data.get('event') not in LISTED_IN_FULL and event.raw_data.get('node_id') not in in_graphql)
-    if rest_only:
-        _completion['listed_by_rest_only'][number] = dict(rest_only)
-    added = []
+    added,at_limit,unavailable = [],[],[]
     for graphql_type,typed in nodes.items():
         if len(typed) >= EVENTS_LISTED:
-            _completion['types_at_listing_limit'].setdefault(number,[]).append(graphql_type)
+            at_limit.append(graphql_type)
         missing = [node for node in typed if node['id'] not in listed]
         convert = graphql_type in FROM_GRAPHQL and all(
             _actor_and_time(listed[node['id']]) == _actor_and_time(_from_graphql(graphql_type,node))
@@ -364,9 +424,14 @@ def _complete_timeline(issue,events:list) -> list:
         for node in missing:
             event = _from_graphql(graphql_type,node) if convert else _issue_event(requester,owner,name,node['id'])
             if event is None:
-                _completion['events_unavailable'].setdefault(number,[]).append(node['id'])
+                unavailable.append(node['id'])
             else:
                 added.append(event)
+    # the counts change only now, so that a completion that fails halfway leaves them as they were
+    _completion['items_checked'] += 1
+    for key,value in (('listed_by_rest_only',dict(rest_only)),('types_at_listing_limit',at_limit),('events_unavailable',unavailable)):
+        if value:
+            _completion[key][number] = value
     if not added:
         return events
     _completion['items_completed'].append(number)
@@ -530,7 +595,7 @@ def _timeline_nodes(requester,kind:str,owner:str,name:str,number:int) -> dict:
                 lines = query.split('\n')
                 refused = [re.match(r't(\d+): timelineItems',lines[line - 1]) if line and 0 < line <= len(lines) else None for line in e.lines]
                 if not refused or not all(refused):
-                    raise RuntimeError(f"GraphQL refused fields that are not event types: {e}") from e
+                    raise GraphQLError(f"GraphQL refused fields that are not event types: {e}") from e
                 _completion['types_unavailable'].update(types[int(match.group(1))][1] for match in refused)
                 found = None
                 break
@@ -567,12 +632,30 @@ class _TooLarge(Exception):
     '''GraphQL refused a query that exceeds its resource limits.'''
 
 
+class GraphQLError(RuntimeError):
+    '''GraphQL answered with errors, or its rate limit stayed exceeded after the waits.'''
+
+
 class _InsufficientScopes(Exception):
-    '''GraphQL refused fields because the token lacks a scope: `lines` holds the line of each refused field in the
-    query (None where GraphQL gave no location).'''
-    def __init__(self,errors):
-        self.lines = [location.get('line') for error in errors for location in error.get('locations') or [{}]]
-        super().__init__(f"token lacks a scope, fields on lines {self.lines}: {errors[0].get('message')}")
+    '''GraphQL refused fields of `query` because the token lacks a scope: `locations` holds (line, column) of each
+    refused field (None where GraphQL gave no location), and `lines` its line.'''
+    def __init__(self,errors,query:str=''):
+        self.query = query
+        self.locations = [(location.get('line'),location.get('column')) for error in errors for location in error.get('locations') or [{}]]
+        self.lines = [line for line,_ in self.locations]
+        super().__init__(f"token lacks a scope, fields at {self.locations}: {errors[0].get('message')}")
+
+
+# Errors of GitHub, of the network (after the repeats, see RETRY_BACKOFF) and of GraphQL. An addition to the REST
+# payloads that meets one is left out, and the item is mapped without it.
+ADDITION_ERRORS = (GithubException,requests.exceptions.RequestException,GraphQLError,_TooLarge,_InsufficientScopes)
+
+
+def _unavailable(e:Exception) -> bool:
+    '''Whether `e` means that GitHub could not be reached or kept failing until the repeats ran out (an outage), as
+    opposed to an error of one request, which another request may not meet.'''
+    return (isinstance(e,(requests.exceptions.RetryError,requests.exceptions.ConnectionError,requests.exceptions.Timeout))
+            or (isinstance(e,GithubException) and (e.status or 0) >= 500))
 
 
 def _graphql(requester,query:str,variables:dict,attempts:int=5,missing_ok:bool=False) -> dict:
@@ -597,13 +680,13 @@ def _graphql(requester,query:str,variables:dict,attempts:int=5,missing_ok:bool=F
         errors = body.get('errors') or []
         if any(e.get('type') == 'RATE_LIMITED' for e in errors) or Requester.isRateLimitError(body.get('message')):
             if waits == RATE_LIMIT_WAITS:
-                raise RuntimeError(f"GraphQL rate limit still exceeded after {waits} waits")
+                raise GraphQLError(f"GraphQL rate limit still exceeded after {waits} waits")
             time.sleep(_rate_limit_wait(headers,waits))
             waits += 1
             continue
         scopes = [e for e in errors if e.get('type') == 'INSUFFICIENT_SCOPES']
         if scopes:
-            raise _InsufficientScopes(scopes)
+            raise _InsufficientScopes(scopes,query)
         if any(e.get('type') == 'RESOURCE_LIMITS_EXCEEDED' or (e.get('message') or '').startswith('Resource limits') for e in errors):
             raise _TooLarge(errors[0].get('message'))
         if missing_ok and body.get('data') and all(e.get('type') in ('NOT_FOUND','FORBIDDEN') for e in errors):
@@ -611,7 +694,7 @@ def _graphql(requester,query:str,variables:dict,attempts:int=5,missing_ok:bool=F
         if errors or not body.get('data'):
             # a query that GraphQL rejects (an error with a code, such as a field it does not know) fails again
             if failures == attempts - 1 or any((e.get('extensions') or {}).get('code') for e in errors):
-                raise RuntimeError(f"GraphQL errors: {errors[:3]}")
+                raise GraphQLError(f"GraphQL errors: {errors[:3]}")
             time.sleep(10 * 3 ** failures)
             failures += 1
             continue
@@ -706,7 +789,9 @@ def _lookup_pending_profiles(github_access_token:str) -> None:
     '''Looks up `created_at` of all registered accounts: one GraphQL request (`nodes`, 1 point of the separate
     GraphQL rate limit) per 100 accounts instead of one `GET /user/{id}` per account. An account is kept only when
     GraphQL returns it with the same database id and type as the REST summary. Everything else (deleted or
-    suspended accounts, a failed request, an older PyGithub) is left to the REST lookup in `_get_user_data`.'''
+    suspended accounts, a failed request) is left to the REST lookup in `_get_user_data`. When GitHub
+    could not be reached (after the repeats, see RETRY_BACKOFF), the later batches are not sent: their accounts are left
+    to the REST lookup too, or looked up with the next items in which they appear.'''
 
     accounts = list(_pending.values())
     _pending.clear()
@@ -719,7 +804,9 @@ def _lookup_pending_profiles(github_access_token:str) -> None:
                 "POST", requester.graphql_url,
                 input={"query": _CREATED_AT_QUERY, "variables": {"ids": [account['node_id'] for account in batch]}})
             nodes = ((data or {}).get('data') or {}).get('nodes') or []
-        except Exception:
+        except ADDITION_ERRORS as e:
+            if _unavailable(e):
+                break
             continue
         for account, node in zip(batch, nodes):
             if (isinstance(node, dict) and node.get('databaseId') == account['id']
@@ -763,7 +850,8 @@ def _reset_enrichment() -> None:
     _enrichment.clear()
     _enrichment.update(reviews_added={},events_with_details=Counter(),events_without_details=Counter(),
                        texts_edited=0,first_versions_unavailable=0,pull_requests_with_diff=0,files_capped={},
-                       releases_without_commits=[],items_without_additions={})
+                       releases_without_commits=[],releases_capped={},items_without_additions={},review_lists_unavailable={},
+                       refused_for_scope=[],branches_unavailable=None,releases_unavailable=None)
 
 
 _reset_enrichment()
@@ -821,7 +909,8 @@ def _item_fields(*kinds) -> str:
 
 
 _ANY_ITEM,_ISSUE,_PULL = _item_fields('Issue','PullRequest'),_item_fields('Issue'),_item_fields('PullRequest')
-_PROJECT = 'project { number title url } wasAutomated'
+_PROJECT_FIELDS = 'project { number title url }'   # needs the token scope read:project
+_PROJECT = f'{_PROJECT_FIELDS} wasAutomated'
 _LINKED = f'subject {{ {_ANY_ITEM} }} source {{ {_ANY_ITEM} }}'
 _DUPLICATE = f'canonical {{ {_ANY_ITEM} }} duplicate {{ {_ANY_ITEM} }}'
 # Timeline events whose REST form lacks what they refer to: REST event -> (GraphQL type, the fields asked for)
@@ -875,25 +964,84 @@ def _set_details(requester,owner:str,name:str,batch:list) -> None:
     filtered by these types and matched by node id, for up to DETAIL_BATCH items per query. Each item asks for as many
     events as REST lists (GraphQL counts points by the number asked for), and for more page by page (see
     `_next_cursor`). A type that GraphQL's timeline of the item's kind lacks is not asked for.
-    `_enrichment['events_without_details']` counts the events that GraphQL did not give.'''
+    `_enrichment['events_without_details']` counts the events that GraphQL did not give. A token without the scope
+    read:project may not read board events or their project (see `_refused_for_scope`): what GraphQL refuses is left
+    out for the rest of the extraction, and `_enrichment['refused_for_scope']` names it.'''
 
-    wanted = []
-    for data,raws in batch:
-        kind = 'PullRequest' if data.get('pull_request') else 'Issue'
-        available = {graphql_type for _,graphql_type in _types_of(requester,kind)}
-        listed = [raw for raw in raws if _detailed(kind,raw) and DETAILED_EVENTS[raw['event']][0] in available]
-        if listed:
-            wanted.append((data['number'],kind,sorted({DETAILED_EVENTS[raw['event']][0] for raw in listed}),min(100,len(listed)),None))
+    def wanted():
+        refused = set(_enrichment['refused_for_scope'])
+        items = []
+        for data,raws in batch:
+            kind = 'PullRequest' if data.get('pull_request') else 'Issue'
+            available = {graphql_type for _,graphql_type in _types_of(requester,kind)} - refused
+            listed = [raw for raw in raws if _detailed(kind,raw) and DETAILED_EVENTS[raw['event']][0] in available]
+            if listed:
+                items.append((data['number'],kind,sorted({DETAILED_EVENTS[raw['event']][0] for raw in listed}),min(100,len(listed)),None))
+        return items
 
     def query(group):
+        # one line per item, per type asked for and per fragment, so that GraphQL's location of a refused field tells
+        # what it belongs to (see `_refused_for_scope`)
+        without_project = 'project' in _enrichment['refused_for_scope']
         parts = []
         for i,(number,kind,types,first,cursor) in enumerate(group):
             after = f', after: {json.dumps(cursor)}' if cursor else ''
-            fragments = ' '.join(f'... on {t} {{ id {fields} }}' for t,fields in DETAILED_EVENTS.values() if t in types)
+            fragments = '\n'.join(f'... on {t} {{ id {fields.replace(_PROJECT_FIELDS,"") if without_project else fields} }}'
+                                  for t,fields in DETAILED_EVENTS.values() if t in types)
+            item_types = ',\n'.join(map(_enum_name,types))
             parts.append(f'p{i}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ issueOrPullRequest(number: {number}) {{ '
-                         f'... on {kind} {{ timelineItems(first: {first}{after}, itemTypes: [{", ".join(map(_enum_name,types))}]) {{ '
-                         f'totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ __typename {fragments} }} }} }} }} }}')
-        return 'query { rateLimit { remaining resetAt } ' + ' '.join(parts) + ' }'
+                         f'... on {kind} {{ timelineItems(first: {first}{after}, itemTypes: [\n{item_types}\n]) {{ '
+                         f'totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ __typename\n{fragments}\n}} }} }} }} }}')
+        return 'query { rateLimit { remaining resetAt }\n' + '\n'.join(parts) + '\n}'
+
+    while True:
+        try:
+            nodes = _detail_nodes(requester,wanted(),query)
+            break
+        except _InsufficientScopes as e:
+            refused = _refused_for_scope(e)
+            if refused is None or refused <= set(_enrichment['refused_for_scope']):
+                raise
+            _enrichment['refused_for_scope'] += sorted(refused - set(_enrichment['refused_for_scope']))
+    for data,raws in batch:
+        kind = 'PullRequest' if data.get('pull_request') else 'Issue'
+        for raw in raws:
+            if not _detailed(kind,raw):
+                continue
+            node = nodes.get(raw['node_id'])
+            if node is None:
+                _enrichment['events_without_details'][raw['event']] += 1
+                continue
+            raw['details'] = _details(raw['event'],node,data['number'],f"{owner}/{name}")
+            _enrichment['events_with_details'][raw['event']] += 1
+
+
+def _refused_for_scope(e:_InsufficientScopes):
+    '''What a refusal of `_set_details`'s query (see `_InsufficientScopes`) is about, from the line and column of each
+    refused field: 'project' for a field in the project of a board event (`_PROJECT_FIELDS`), else the GraphQL type of
+    the event type whose line it is on (its fragment, or its value in `itemTypes`). None if a refused field is on
+    another line, so that it is about something else.'''
+
+    lines = e.query.split('\n')
+    types = {_enum_name(graphql_type):graphql_type for graphql_type,_ in DETAILED_EVENTS.values()}
+    refused = set()
+    for line,column in e.locations:
+        text = lines[line - 1] if line and 0 < line <= len(lines) else ''
+        fragment = re.match(r'\.\.\. on (\w+) \{',text)
+        project = text.find(_PROJECT_FIELDS)
+        if fragment and fragment.group(1) in types.values():
+            refused.add('project' if project >= 0 and project < (column or 0) <= project + len(_PROJECT_FIELDS)
+                        else fragment.group(1))
+        elif text.rstrip(',') in types:
+            refused.add(types[text.rstrip(',')])
+        else:
+            return None
+    return refused or None
+
+
+def _detail_nodes(requester,wanted:list,query) -> dict:
+    '''Node id -> GraphQL node of the timeline events asked for in `wanted` ((number, kind, types, first, cursor) per
+    item), page by page (see `_set_details`).'''
 
     nodes,received = {},Counter()
     while wanted:
@@ -906,17 +1054,7 @@ def _set_details(requester,owner:str,name:str,batch:list) -> None:
             if cursor is not None:
                 later.append((number,kind,types,100,cursor))
         wanted = later
-    for data,raws in batch:
-        kind = 'PullRequest' if data.get('pull_request') else 'Issue'
-        for raw in raws:
-            if not _detailed(kind,raw):
-                continue
-            node = nodes.get(raw['node_id'])
-            if node is None:
-                _enrichment['events_without_details'][raw['event']] += 1
-                continue
-            raw['details'] = _details(raw['event'],node,data['number'],f"{owner}/{name}")
-            _enrichment['events_with_details'][raw['event']] += 1
+    return nodes
 
 
 def _rest_item(node):
@@ -1089,18 +1227,25 @@ def _set_diffs(requester,owner:str,name:str,pulls:list) -> None:
             _enrichment['files_capped'][data['number']] = diff['changed_files']
 
 
-def _get_releases(repo) -> list:
+def _get_releases(repo,merged_since) -> list:
     '''Every published release of the repository (drafts, which only maintainers see, are passed over), oldest first:
     id, tag, publication time, address, whether it is a prerelease (such as an alpha or a release candidate), and the
     commits that it adds to an earlier release: those of the comparison of the earlier release's tag with its own
     (`GET /repos/{owner}/{repo}/compare/{earlier}...{tag}`, 100 commits per request), every commit that its tag reaches
-    and the earlier tag does not. A prerelease is compared with the release published just before it, a full release
-    with the full release published before it, or with the first release when there is none. The earliest release that
-    lists a commit is thus the first release that contains it, and the earliest full release that lists it the first
-    full release that contains it: an earlier release does not reach it, and a release that does lists it unless the
-    release it is compared with reaches it, which is then the earlier one. The first release, and a release whose
-    comparison GitHub refuses (a tag deleted since), list no commits (None, listed in
-    `_enrichment['releases_without_commits']`).'''
+    and the earlier tag does not. The comparison of a prerelease starts from the release published just before it, that
+    of a full release from the full release published before it, or from the first release when there is none. The
+    earliest release that lists a commit is thus the first release that contains it, and the earliest full release that
+    lists it the first full release that contains it: an earlier release does not reach it, and a release that does
+    lists it unless the release that its comparison starts from reaches it, which is then the earlier one. The first
+    release, and a release whose comparison GitHub refuses (a tag deleted since), list no commits (None, listed in
+    `_enrichment['releases_without_commits']`). GitHub lists at most 10,000 commits of a comparison, the newest, and
+    gives their full number in `ahead_by`: a release whose comparison has more keeps the listed ones and is listed in
+    `_enrichment['releases_capped']` (tag: listed and full number).
+
+    Only the releases published at or after `merged_since` (the time of the earliest merge extracted, None when no merge
+    was) are compared, so that an extraction of recent items compares only recent releases. An earlier release lists no
+    commits (None, not listed as without commits): it was published before every merge, so that it gives none an event
+    (see map_data._map_releases), and the comparisons of later releases can still start from its tag.'''
 
     requester = repo._requester
     listed,url,parameters = [],f"{repo.url}/releases",{"per_page":100}
@@ -1109,26 +1254,32 @@ def _get_releases(repo) -> list:
         listed += [release for release in page or [] if not release.get('draft') and release.get('published_at')]
         url,parameters = _next_page(headers),None
     listed.sort(key=lambda release: (release['published_at'],release['id']))
-    releases,last_full = [],None
+    releases,last_full,without,capped = [],None,[],{}   # stored when every comparison is read
     for i,release in enumerate(listed):
         prerelease = bool(release.get('prerelease'))
         earlier = (listed[i - 1] if prerelease else last_full or listed[0]) if i else None
         if not prerelease:
             last_full = release
         commits = None
-        if earlier is not None:
+        compared = merged_since is not None and _parse_time(release['published_at']) >= merged_since
+        if compared and earlier is not None:
             commits,url,parameters = [],f"{repo.url}/compare/{quote(earlier['tag_name'],safe='')}...{quote(release['tag_name'],safe='')}",{"per_page":100}
+            ahead = 0
             try:
                 while url:
                     headers,page = requester.requestJsonAndCheck("GET",url,parameters=parameters)
                     commits += [commit['sha'] for commit in page.get('commits') or []]
+                    ahead = max(ahead,page.get('ahead_by') or 0)
                     url,parameters = _next_page(headers),None
             except GithubException as e:
                 if e.status not in (404,422):
                     raise
                 commits = None
-        if commits is None:
-            _enrichment['releases_without_commits'].append(release['tag_name'])
+            if commits is not None and len(commits) < ahead:
+                capped[release['tag_name']] = f"{len(commits)} of {ahead} commits listed"
+        if compared and commits is None:
+            without.append(release['tag_name'])
         releases.append({'id':release['id'],'tag_name':release['tag_name'],'published_at':release['published_at'],
                          'html_url':release.get('html_url'),'prerelease':prerelease,'commits':commits})
+    _enrichment['releases_without_commits'],_enrichment['releases_capped'] = without,capped
     return releases

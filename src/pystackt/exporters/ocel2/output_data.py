@@ -1,7 +1,10 @@
+import os
 import sqlite3
+from contextlib import closing, suppress
 import duckdb
 
 from pystackt.utils import _connection
+from pystackt.exporters.ocel2.map_data import _quoted
 
 
 def _sqlite_column_definitions(table_name:str,columns:list) -> str:
@@ -11,7 +14,7 @@ def _sqlite_column_definitions(table_name:str,columns:list) -> str:
 
     datatype = {name:dtype for name,dtype in columns}
     names = [name for name,_ in columns]
-    plain = lambda name: f'"{name}" {datatype[name]}'
+    plain = lambda name: f'{_quoted(name)} {datatype[name]}'
 
     if table_name in ('event_map_type','object_map_type'):
         return "ocel_type TEXT PRIMARY KEY, ocel_type_map TEXT NOT NULL UNIQUE"
@@ -42,10 +45,11 @@ def _sqlite_column_definitions(table_name:str,columns:list) -> str:
 
 
 def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2",sqlite_db:str="./ocel2.sqlite",con=None):
-    """Copies the tables inside `quack_schema` of DuckDB database `quack_db` into a (new) SQLite database `sqlit_db`.
+    """Copies the tables inside `quack_schema` of DuckDB database `quack_db` into a (new) SQLite database `sqlite_db`.
     Tables are created with the primary and foreign keys of the OCEL 2.0 relational format, which tools such as
-    PM4Py validate. Note that tables in `sqlite_db` will be overwritten if they already exist, but other tables
-    will not be deleted. It is therefore recommended to always create a new SQLite database file."""
+    PM4Py validate. Tables in `sqlite_db` will be overwritten if they already exist, but other tables
+    will not be deleted. It is therefore recommended to always create a new SQLite database file. If writing fails,
+    a new file is removed again, and an existing one loses the tables written to it (see `_remove_export`)."""
 
     get_columns_sql = (f"SELECT table_name, column_name, data_type FROM information_schema.columns "
                        f"WHERE table_schema = '{quack_schema}' ORDER BY table_name, ordinal_position")
@@ -55,29 +59,57 @@ def _copy_schema_to_sqlite(quack_db:str="./quack.duckdb",quack_schema:str="ocel2
         for table_name,column_name,data_type in quack.sql(get_columns_sql).fetchall():
             columns.setdefault(table_name,[]).append((column_name,data_type))
 
-    # 1. Declare the tables, with keys, in SQLite (one transaction instead of one per statement)
-    with sqlite3.connect(sqlite_db) as lite:
-        lite.execute("BEGIN")
-        for table_name,table_columns in columns.items():
-            lite.execute(f'DROP TABLE IF EXISTS "{table_name}"')
-            lite.execute(f'CREATE TABLE "{table_name}" ({_sqlite_column_definitions(table_name,table_columns)})')
-    lite.close()
+    existed,declared = os.path.exists(sqlite_db),False
+    try:
+        # 1. Declare the tables, with keys, in SQLite (one transaction instead of one per statement)
+        with closing(sqlite3.connect(sqlite_db)) as lite, lite:
+            lite.execute("BEGIN")
+            for table_name,table_columns in columns.items():
+                lite.execute(f'DROP TABLE IF EXISTS {_quoted(table_name)}')
+                lite.execute(f'CREATE TABLE {_quoted(table_name)} ({_sqlite_column_definitions(table_name,table_columns)})')
+        declared = True
 
-    # 2. Fill them from DuckDB (one transaction instead of one per table)
-    with _connection(quack_db,con) as quack:
-        quack.sql(f"ATTACH '{sqlite_db}' as sqlite_db (TYPE sqlite);")
-        quack.begin()
-        for table_name,table_columns in columns.items():
-            column_list = ", ".join(f'"{name}"' for name,_ in table_columns)
-            quack.sql(f'INSERT INTO sqlite_db."{table_name}" ({column_list}) SELECT {column_list} FROM {quack_schema}."{table_name}";')
-        quack.commit()
-        quack.sql("DETACH sqlite_db;")
+        # 2. Fill them from DuckDB (one transaction instead of one per table)
+        with _connection(quack_db,con) as quack:
+            quack.sql(f"ATTACH '{sqlite_db.replace("'","''")}' as sqlite_db (TYPE sqlite);")
+            try:
+                quack.begin()
+                try:
+                    for table_name,table_columns in columns.items():
+                        column_list = ", ".join(_quoted(name) for name,_ in table_columns)
+                        quack.sql(f'INSERT INTO sqlite_db.{_quoted(table_name)} ({column_list}) SELECT {column_list} FROM {quack_schema}.{_quoted(table_name)};')
+                    quack.commit()
+                except BaseException:
+                    with suppress(duckdb.Error):   # a failed commit has ended the transaction already
+                        quack.rollback()
+                    raise
+            finally:
+                quack.sql("DETACH sqlite_db;")
+    except BaseException:
+        if declared or not existed:   # a failed declaration is rolled back and leaves an existing file as it was
+            _remove_export(sqlite_db,existed,list(columns))
+        raise
 
     # 3. Check that every reference resolves
-    with sqlite3.connect(sqlite_db) as lite:
+    with closing(sqlite3.connect(sqlite_db)) as lite:
         broken = lite.execute("PRAGMA foreign_key_check").fetchall()
-    lite.close()
     if broken:
         print(f"WARNING: {len(broken)} rows in {sqlite_db} reference a missing event, object or type, for example {broken[0]}.")
 
     return None
+
+
+def _remove_export(sqlite_db:str,existed:bool,tables:list) -> None:
+    """After a failed export: removes `sqlite_db` if the export created it, else drops `tables` from it, so that no
+    half-written log is left. Prints a warning if that fails too."""
+
+    try:
+        if not existed:
+            if os.path.exists(sqlite_db):
+                os.remove(sqlite_db)
+            return
+        with closing(sqlite3.connect(sqlite_db)) as lite, lite:
+            for table_name in tables:
+                lite.execute(f'DROP TABLE IF EXISTS {_quoted(table_name)}')
+    except (OSError,sqlite3.Error) as e:
+        print(f"WARNING: the export to {sqlite_db} failed, and its tables could not be removed again ({e}).")

@@ -4,6 +4,8 @@ boundary is replaced by fake payloads shaped like GitHub's REST responses.
 Run from the repository root:  python -m unittest discover -s tests
 """
 import base64
+from contextlib import closing, redirect_stdout
+import io
 import os
 import re
 import sqlite3
@@ -87,20 +89,32 @@ def fake_profile(user_id, token):
     return PROFILES.get(user_id)   # None for the deleted account, as _get_user_data returns on a 404
 
 
-def extract(folder, issues=None, events=None, heads=None, releases=(), enrich=lambda repo, batch: None, **options):
+class FakeHeads(dict):
+    """Pull request branches as `_get_pull_heads` gives them, read in full."""
+    error = None
+
+    def read_down_to(self, number):
+        pass
+
+
+def extract(folder, issues=None, events=None, heads=None, releases=(), enrich=lambda repo, batch: None,
+            repository="owner/repo", given="owner/repo", **options):
     """An extraction of fake items. The step that adds what REST payloads lack (`_enrich_batch`) does nothing by default:
-    the fake payloads carry what it would add."""
+    the fake payloads carry what it would add. `repository` is the repository's full name as GitHub gives it, `given`
+    the name the extraction is asked for. `releases` is a list, or a function of the time of the earliest merge, as
+    `_get_releases` takes it."""
     db = os.path.join(folder, "log.duckdb")
     issues = ISSUES if issues is None else issues
     events = events or (lambda item: [SimpleNamespace(raw_data=e) for e in item.timeline])
-    with patch.object(extractor, "_connect_to_github_repo", lambda *args: None), \
+    get_releases = releases if callable(releases) else lambda merged_since: list(releases)
+    with patch.object(extractor, "_connect_to_github_repo", lambda *args: SimpleNamespace(full_name=repository, _requester=None)), \
          patch.object(extractor, "_get_issues", lambda repo, max_issues, only_closed=True, skipped=None: (issues, len(issues))), \
          patch.object(extractor, "_get_events", events), \
-         patch.object(extractor, "_get_pull_heads", lambda repo: heads or {}), \
-         patch.object(extractor, "_get_releases", lambda repo: list(releases)), \
+         patch.object(extractor, "_get_pull_heads", lambda repo: heads if isinstance(heads, FakeHeads) else FakeHeads(heads or {})), \
+         patch.object(extractor, "_get_releases", lambda repo, merged_since: get_releases(merged_since)), \
          patch.object(extractor, "_enrich_batch", enrich), \
          patch.object(mapper, "_get_user_data", fake_profile):
-        summary = pystackt.get_github_log("offline", "owner", "repo", None, quack_db=db, **options)
+        summary = pystackt.get_github_log("offline", *given.split("/"), None, quack_db=db, **options)
     return db, summary
 
 
@@ -242,7 +256,7 @@ class RepeatingConnectionTest(unittest.TestCase):
 
 
 class BatchProfileTest(unittest.TestCase):
-    """Accounts seen in fetched timelines are looked up together (GraphQL `nodes`); anything GraphQL does not
+    """Accounts seen in fetched timelines are looked up together (GraphQL `nodes`). Anything GraphQL does not
     confirm falls back to `GET /user/{id}`."""
 
     def setUp(self):
@@ -366,7 +380,7 @@ class ExtractorTest(unittest.TestCase):
         self.assertEqual(values[("closed closed (#3)", "state_reason")], "not_planned")
 
     def test_created_event_carries_no_current_state(self):
-        # The issue payload holds the current milestone and state reason of #1; the created event must not.
+        # The issue payload holds the current milestone and state reason of #1. The created event must not.
         names = {a for (e, a) in self.attributes() if e.startswith("created")}
         self.assertEqual(names, {"author_association"})
 
@@ -400,10 +414,10 @@ class ExtractorTest(unittest.TestCase):
         def enrich(repo, batch):
             calls.append(sorted(data["number"] for data, _ in batch))
             if any(data["number"] == 2 for data, _ in batch):
-                raise RuntimeError("GraphQL errors")
+                raise get_data.GraphQLError("GraphQL errors")
         db, summary = extract(tempfile.mkdtemp(), issues=ISSUES[2:], enrich=enrich)
         self.assertEqual(calls, [[1, 2], [2], [1]])
-        self.assertEqual((summary["skipped"], summary["enrichment"]["items_without_additions"]), ({}, {2: "RuntimeError: GraphQL errors"}))
+        self.assertEqual((summary["skipped"], summary["enrichment"]["items_without_additions"]), ({}, {2: "GraphQLError: GraphQL errors"}))
         items = {d for d, in rows(db, """select o.description from main.objects o join main.object_types t
             on t.id = o.object_type_id where t.description in ('issue', 'pull_request')""")}
         self.assertEqual(items, {"#1", "#2"})
@@ -669,14 +683,14 @@ def head(opened, closed, ref="b", repo="owner/repo"):
 class AssignPushesTest(unittest.TestCase):
     def ids(self, heads, activity, changes=None):
         """The updates each pull request gets: from `_assign_pushes`, then `_while_open` with its timeline's closings
-        and reopenings (`changes`; by default its one closing)."""
+        and reopenings (`changes`, by default its one closing)."""
         assigned = mapper._assign_pushes(heads, activity, "owner/repo")
         changes = changes or {n: [(mapper._parse_time(h["closed_at"]), "closed")] if h["closed_at"] else [] for n, h in heads.items()}
         return {n: [r["id"] for r in mapper._while_open(rs, changes[n])] for n, rs in assigned.items()}
 
     def test_window_rules(self):
         activity = [record(1, "2024-01-01T00:00:00Z", ref="refs/heads/other"),   # the record starts here
-                    record(2, "2024-01-05T00:00:00Z"),    # before #2 opened; the branch's creation is not in the record
+                    record(2, "2024-01-05T00:00:00Z"),    # before #2 opened, and the branch's creation is not in the record
                     record(3, "2024-01-10T00:00:00Z"),    # #2 and #3 both open
                     record(4, "2024-01-12T00:00:00Z"),    # #2 closed, #3 open
                     record(5, "2024-01-20T00:00:00Z"),    # both closed, before #4 opened
@@ -751,7 +765,8 @@ class UnlistedIssuesTest(unittest.TestCase):
         def get_issue(number):
             requested.append(number)
             return Lazy(number)
-        repo = SimpleNamespace(url="/repos/owner/repo", get_issue=get_issue)   # what a lazy client's repository holds
+        repo = SimpleNamespace(url="/repos/owner/repo", get_issue=get_issue,   # what a lazy client's repository holds
+                               get_issues=lambda **kwargs: iter(()))           # no open issues listed
         listed = [SimpleNamespace(number=5), SimpleNamespace(number=3)]
         self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True, {})], [5, 3, 4])
         self.assertEqual(requested, [4, 2, 1])
@@ -760,6 +775,36 @@ class UnlistedIssuesTest(unittest.TestCase):
         self.assertEqual(requested, [4])   # between 3 and 5 only
         answers[4] = dict(answers[4], state="open")
         self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True, {})], [5, 3])     # closed issues only
+
+    def test_open_issues_come_from_the_open_listing(self):
+        url = "https://api.github.com/repos/owner/repo"
+        requested, read = [], []
+
+        def get_issue(number):
+            requested.append(number)
+            return SimpleNamespace(number=number, raw_data={"number": number, "repository_url": url, "state": "open"})
+
+        def get_issues(**kwargs):
+            self.assertEqual(kwargs, {"state": "open", "sort": "created", "direction": "desc"})
+            for number in (12, 9, 7, 4, 2, 1):   # 12 is newer than the newest closed issue, 6 is missed
+                read.append(number)
+                yield SimpleNamespace(number=number)
+        repo = SimpleNamespace(url="/repos/owner/repo", get_issue=get_issue, get_issues=get_issues)
+        listed = [SimpleNamespace(number=n) for n in (10, 8, 5, 3)]
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, False, True, {})], [10, 8, 5, 3])
+        self.assertEqual(requested, [6])        # 9, 7 and 4 are listed as open
+        self.assertEqual(read, [12, 9, 7, 4, 2])   # down to the oldest number of the range, 3
+        requested.clear()
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True, {})], [10, 8, 5, 3])
+        self.assertEqual(requested, [6])        # 2 and 1 are open too
+
+        def failing(**kwargs):
+            yield SimpleNamespace(number=9)
+            raise GithubException(502, {"message": "Server Error"}, None)
+        repo.get_issues = failing
+        requested.clear()
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, True, {})], [10, 8, 5, 3])
+        self.assertEqual(requested, [7, 6, 4, 2, 1])   # 9 was read before the failure, the others are requested
 
     def test_an_issue_listed_twice_is_yielded_once(self):
         # an issue opened while the listing is read moves the others down a page
@@ -1111,7 +1156,7 @@ class DetailsTest(unittest.TestCase):
         get_data._reset_enrichment()
         with patch.object(get_data, "_grouped", grouped), patch.object(get_data, "_types_of", lambda requester, kind: types):
             get_data._set_details(None, "owner", "repo", [({"number": 5}, raws)])
-        self.assertIn("timelineItems(first: 2, itemTypes: [CONNECTED_EVENT, SUB_ISSUE_ADDED_EVENT])", queries[0])
+        self.assertIn("timelineItems(first: 2, itemTypes: [\nCONNECTED_EVENT,\nSUB_ISSUE_ADDED_EVENT\n])", queries[0])
         self.assertIn("... on Issue {", queries[0])
         self.assertEqual(raws[0]["details"]["target"]["number"], 9)
         self.assertNotIn("details", raws[2])
@@ -1138,7 +1183,7 @@ class DetailsTest(unittest.TestCase):
         types = [("PROJECT_V2_ITEM_STATUS_CHANGED_EVENT", "ProjectV2ItemStatusChangedEvent")]
         with patch.object(get_data, "_grouped", grouped), patch.object(get_data, "_types_of", lambda requester, kind: types):
             get_data._set_details(None, "owner", "repo", [({"number": 5}, raws)])
-        self.assertIn("timelineItems(first: 3, itemTypes: [PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]) { totalCount", queries[0])
+        self.assertIn("timelineItems(first: 3, itemTypes: [\nPROJECT_V2_ITEM_STATUS_CHANGED_EVENT\n]) { totalCount", queries[0])
         self.assertIn('timelineItems(first: 100, after: "c"', queries[1])
         self.assertEqual([raw["details"]["status_to"] for raw in raws], ["Done"] * 3)
         self.assertEqual(dict(get_data._enrichment["events_without_details"]), {})
@@ -1152,7 +1197,7 @@ class DetailsTest(unittest.TestCase):
 
         def commands(requester, batch):
             data["commands"] = ["/lgtm"]
-            raise RuntimeError("GraphQL errors")
+            raise get_data.GraphQLError("GraphQL errors")
         get_data._reset_enrichment()
         repo = SimpleNamespace(_requester=None, url="https://api.github.com/repos/owner/repo")
         with patch.object(get_data, "_set_details", details), patch.object(get_data, "_set_commands", commands), \
@@ -1224,8 +1269,12 @@ class PullHeadsTest(unittest.TestCase):
                  SimpleNamespace(_rawData={"number": 2, "head": {"ref": "feat", "repo": {"full_name": "owner/repo"}, "label": "owner:feat"},
                                            "base": {"ref": "develop", "label": "owner:develop"}, "created_at": "c", "closed_at": "d"})]
         heads = get_data._get_pull_heads(SimpleNamespace(get_pulls=lambda **kwargs: pulls))
+        heads.read_down_to(0)
         self.assertEqual((heads[1]["from_fork"], heads[1]["head_repo"], heads[1]["base_ref"]), (True, None, "main"))
         self.assertEqual((heads[2]["from_fork"], heads[2]["head_ref"], heads[2]["base_ref"]), (False, "feat", "develop"))
+
+
+EARLY = get_data._parse_time("2000-01-01T00:00:00Z")   # a merge before every release: every release is compared
 
 
 class ReleasesTest(unittest.TestCase):
@@ -1244,7 +1293,7 @@ class ReleasesTest(unittest.TestCase):
                 raise GithubException(404, {"message": "Not Found"}, None)
             return {}, pages[url]
         get_data._reset_enrichment()
-        releases = get_data._get_releases(SimpleNamespace(url=root, _requester=SimpleNamespace(requestJsonAndCheck=request)))
+        releases = get_data._get_releases(SimpleNamespace(url=root, _requester=SimpleNamespace(requestJsonAndCheck=request)), EARLY)
         self.assertEqual([(r["tag_name"], r["commits"]) for r in releases], [("v1.0.0", None), ("v1.0.1", ["fix"]), ("v1.1.0", None)])
         self.assertEqual(get_data._enrichment["releases_without_commits"], ["v1.0.0", "v1.1.0"])
 
@@ -1261,7 +1310,7 @@ class ReleasesTest(unittest.TestCase):
             return {}, {"commits": [{"sha": url.split("...")[1]}]}
         get_data._reset_enrichment()
         releases = get_data._get_releases(SimpleNamespace(url="https://api.github.com/repos/o/r",
-                                                          _requester=SimpleNamespace(requestJsonAndCheck=request)))
+                                                          _requester=SimpleNamespace(requestJsonAndCheck=request)), EARLY)
         self.assertEqual(asked, ["v1.0.0-beta.1...v1.0.0", "v1.0.0...v1.1.0-rc.1", "v1.0.0...v1.0.1", "v1.0.1...v1.1.0"])
         self.assertEqual([r["prerelease"] for r in releases], [True, False, True, False, False])
 
@@ -1317,7 +1366,7 @@ ENRICHED_HEADS = {21: {"head_ref": "21-fix", "head_repo": "owner/repo", "base_re
 RELEASES = [{"id": 1, "tag_name": "v1.0.0", "published_at": "2024-05-01T00:00:00Z", "html_url": "r1", "prerelease": False, "commits": None},
             {"id": 3, "tag_name": "v1.1.0-rc.1", "published_at": "2024-06-05T00:00:00Z", "html_url": "r3", "prerelease": True, "commits": ["m21"]},
             {"id": 2, "tag_name": "v1.1.0", "published_at": "2024-06-10T00:00:00Z", "html_url": "r2", "prerelease": False,
-             "commits": ["m21", "m22", "other"]}]   # compared with v1.0.0, so it lists m21 again
+             "commits": ["m21", "m22", "other"]}]   # its comparison starts from v1.0.0, so it lists m21 again
 
 
 class EnrichedExtractionTest(unittest.TestCase):
@@ -1391,3 +1440,517 @@ class EnrichedExtractionTest(unittest.TestCase):
             commands = lite.execute("select commands from event_commented").fetchall()
         self.assertTrue({"project", "issue_type", "release", "file"} <= types)
         self.assertEqual(commands, [("/lgtm\n/assign @alice",)])
+
+
+class RepositoryNameTest(unittest.TestCase):
+    """The repository's full name as GitHub gives it decides which references stay within the repository: the name an
+    extraction is asked for may differ in case, or be the former name of a renamed repository, which GitHub redirects."""
+
+    def test_case_and_former_names(self):
+        for given in ("Owner/Repo", "someone/old-name"):
+            db, _ = extract(tempfile.mkdtemp(), given=given)
+            external = {d for d, in rows(db, "select description from main.objects where description like 'external:%'")}
+            self.assertEqual(external, {"external:other/repo#9", "external:owner/repo#99"}, given)
+
+    def test_the_repository_is_fetched_when_connecting(self):
+        """A lazy repository holds the name given until it is fetched. PyGithub follows the redirect from a former name
+        without the query string, so the listings must use the address that the fetch gives."""
+        class LazyRepository:
+            full_name, url = "someone/old-name", "/repos/someone/old-name"
+
+            def complete(self):
+                self.full_name, self.url = "owner/repo", "https://api.github.com/repos/owner/repo"
+                return self
+        client = SimpleNamespace(get_repo=lambda name: LazyRepository())
+        with patch.object(get_data, "_github_client", lambda token: client):
+            repo = get_data._connect_to_github_repo("token", "someone", "old-name")
+        self.assertEqual((repo.full_name, repo.url), ("owner/repo", "https://api.github.com/repos/owner/repo"))
+
+    def test_case_of_a_head_repository(self):
+        activity = [record(1, "2024-01-01T00:00:00Z"), record(2, "2024-01-03T00:00:00Z")]
+        same = mapper._assign_pushes({1: head("2024-01-02T00:00:00Z", None)}, activity, "owner/repo")
+        self.assertTrue(same[1])
+        self.assertEqual(mapper._assign_pushes({1: head("2024-01-02T00:00:00Z", None, repo="Owner/Repo")}, activity, "owner/repo"), same)
+
+
+class EagerClientTest(unittest.TestCase):
+    def test_a_number_that_an_eager_client_cannot_get_is_passed_over(self):
+        """PyGithub before 2.9 sends the request when `get_issue` is called, not when `raw_data` is read."""
+        def get_issue(number):
+            raise GithubException(404, {"message": "Not Found"}, None)
+        repo = SimpleNamespace(url="/repos/owner/repo", get_issue=get_issue)
+        skipped = {}
+        listed = [SimpleNamespace(number=3), SimpleNamespace(number=1)]
+        self.assertEqual([i.number for i in get_data._with_unlisted(repo, listed, True, False, skipped)], [3, 1])
+        self.assertEqual(skipped, {})
+
+
+def failing(error):
+    def step(*args):
+        raise error
+    return step
+
+
+class OptionalAdditionTest(unittest.TestCase):
+    """An addition to a REST timeline that fails leaves the timeline as GitHub lists it, and the item is mapped."""
+
+    def setUp(self):
+        get_data._reset_completion()
+        get_data._reset_enrichment()
+        self.listed = [{"event": "labeled", "created_at": "2024-01-01T00:00:00Z"}]
+        self.item = SimpleNamespace(_rawData={"number": 7, "state": "open", "pull_request": {"url": "p"}},
+                                    get_timeline=lambda: [SimpleNamespace(raw_data=dict(e)) for e in self.listed])
+
+    def test_a_failed_addition_is_listed(self):
+        with patch.object(get_data, "COMPLETE_FROM", 1), \
+             patch.object(get_data, "_complete_timeline", failing(get_data.GraphQLError("GraphQL errors"))), \
+             patch.object(get_data, "_with_review_list", failing(GithubException(403, {"message": "Forbidden"}, None))):
+            got = [event.raw_data for event in get_data._get_events(self.item)]
+        self.assertEqual(got, self.listed)
+        self.assertEqual(get_data._completion["items_not_completed"], {7: "GraphQLError: GraphQL errors"})
+        self.assertEqual(list(get_data._enrichment["review_lists_unavailable"]), [7])
+
+    def test_a_fault_in_the_code_is_raised(self):
+        with patch.object(get_data, "_with_review_list", failing(KeyError("x"))), self.assertRaises(KeyError):
+            get_data._get_events(self.item)
+
+
+class EnrichmentFallbackTest(unittest.TestCase):
+    """What `_enrich_fetched` does when adding what REST payloads lack fails for a batch."""
+
+    def run_with(self, failures, graphql_answers=True):
+        items = [issue(n, f"2024-01-0{n}T00:00:00Z", [{"event": "closed", "created_at": f"2024-01-0{n}T01:00:00Z", "actor": ALICE}])
+                 for n in (3, 2, 1)]
+        calls = []
+
+        def enrich(repo, batch):
+            numbers = [data["number"] for data, _ in batch]
+            calls.append(numbers)
+            error = failures.get("batch" if len(numbers) > 1 else numbers[0])
+            if error is not None:
+                raise error
+        with patch.object(extractor, "_graphql_answers", lambda repo: graphql_answers):
+            _, summary = extract(tempfile.mkdtemp(), issues=items, enrich=enrich)
+        return calls, summary
+
+    def test_an_outage_ends_the_attempts_of_the_batch(self):
+        outage = requests.exceptions.RetryError("too many 502 error responses")
+        calls, summary = self.run_with({"batch": outage, 3: outage}, graphql_answers=False)
+        self.assertEqual(calls, [[3, 2, 1], [3]])
+        self.assertEqual(sorted(summary["enrichment"]["items_without_additions"]), [1, 2, 3])
+        self.assertEqual(summary["skipped"], {})
+
+    def test_one_item_that_cannot_be_answered_leaves_the_others(self):
+        outage = requests.exceptions.RetryError("too many 502 error responses")
+        calls, summary = self.run_with({"batch": outage, 3: outage}, graphql_answers=True)
+        self.assertEqual(calls, [[3, 2, 1], [3], [2], [1]])
+        self.assertEqual(list(summary["enrichment"]["items_without_additions"]), [3])
+
+    def test_a_fault_in_the_code_skips_its_item(self):
+        for fault in (KeyError("bug"), RecursionError("bug")):   # Python's own RuntimeErrors are faults too
+            calls, summary = self.run_with({"batch": fault, 2: fault})
+            self.assertEqual(calls, [[3, 2, 1], [3], [2], [1]])
+            self.assertEqual((list(summary["skipped"]), summary["enrichment"]["items_without_additions"]), ([2], {}))
+
+    def test_graphql_answers(self):
+        repo = SimpleNamespace(_requester=None)
+        with patch.object(extractor, "_graphql", lambda *args, **kwargs: {"rateLimit": {}}):
+            self.assertTrue(extractor._graphql_answers(repo))
+        with patch.object(extractor, "_graphql", failing(requests.exceptions.ConnectionError("down"))):
+            self.assertFalse(extractor._graphql_answers(repo))
+
+
+class AfterTheLastItemTest(unittest.TestCase):
+    """A request that fails after the last item leaves out only what it was for, and the log is stored in any case."""
+
+    def test_a_failed_lookup_leaves_out_its_link_only(self):
+        item = issue(8, "2024-02-01T00:00:00Z", [
+            {"event": "cross-referenced", "created_at": "2024-02-01T01:00:00Z", "actor": ALICE,
+             "source": {"issue": {"html_url": "https://github.com/owner/repo/issues/77", "number": 77, "user": BROKEN,
+                                  "repository": {"full_name": "owner/repo"}}}},   # not extracted, its author's lookup fails
+            {"event": "closed", "created_at": "2024-02-01T02:00:00Z", "actor": ALICE}])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            db, summary = extract(tempfile.mkdtemp(), issues=[item])
+        (key, message), = summary["links_unresolved"].items()
+        self.assertEqual((key.split()[1], message.split(":")[0]), ("source", "GithubException"))
+        self.assertEqual(rows(db, "select count(*) from main.objects where description like 'external:%' or description = 'user:4'"), [(0,)])
+        self.assertEqual(rows(db, "select count(*) from main.events where description like '%(#8)%'"), [(2,)])
+        self.assertIn("WARNING: Links to items not made: 1", out.getvalue())
+
+    def test_a_failed_release_listing_leaves_out_the_releases_only(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            db, summary = extract(tempfile.mkdtemp(), issues=ENRICHED_ISSUES, heads=ENRICHED_HEADS,
+                                  releases=failing(GithubException(403, {"message": "Resource not accessible by personal access token"}, None)))
+        self.assertTrue(summary["enrichment"]["releases_unavailable"].startswith("GithubException: 403"))
+        self.assertEqual(summary["releases"], {"released": 0, "prereleased": 0, "published_before_the_merge": 0, "published": 0})
+        self.assertEqual((event_rows(db, "released"), len(event_rows(db, "merged"))), ([], 2))
+        self.assertIn("WARNING: No released or prereleased events", out.getvalue())
+
+    def test_a_failed_pull_request_listing_leaves_out_the_branches_only(self):
+        heads = FakeHeads()
+        heads.error = "GithubException: 403 Resource not accessible by personal access token"
+        db, summary = extract(tempfile.mkdtemp(), issues=ENRICHED_ISSUES, heads=heads, releases=RELEASES)
+        self.assertEqual(summary["enrichment"]["branches_unavailable"], heads.error)
+        self.assertEqual(rows(db, """select count(*) from main.object_attribute_values v join main.object_attributes a
+            on a.id = v.object_attribute_id where a.description = 'head_branch'"""), [(0,)])
+        self.assertEqual(len(event_rows(db, "released")), 1)
+
+    def test_a_fault_after_the_loop_still_stores_the_log(self):
+        folder = tempfile.mkdtemp()
+        with patch.object(extractor, "_time_at_first_use", failing(ValueError("bug"))), self.assertRaises(ValueError):
+            extract(folder)
+        self.assertEqual(rows(os.path.join(folder, "log.duckdb"), "select count(*) > 0 from main.events"), [(True,)])
+
+    def test_a_repository_without_items(self):
+        self.assertEqual(get_data._get_issues(SimpleNamespace(get_issues=lambda **kwargs: []), None)[1], 0)
+        db, summary = extract(tempfile.mkdtemp(), issues=[])
+        self.assertEqual((summary["skipped"], rows(db, "select count(*) from main.events")), ({}, [(0,)]))
+
+
+class PullHeadsReadingTest(unittest.TestCase):
+    def listing(self, numbers, error=None):
+        self.read = []
+
+        def pulls():
+            for n in numbers:
+                self.read.append(n)
+                yield SimpleNamespace(_rawData={"number": n, "head": {}, "base": {}, "created_at": "c", "closed_at": None})
+            if error is not None:
+                raise error
+        return get_data._get_pull_heads(SimpleNamespace(get_pulls=lambda **kwargs: pulls()))
+
+    def test_the_listing_is_read_only_as_far_as_asked(self):
+        heads = self.listing(range(9, 0, -1))
+        self.assertEqual(self.read, [])
+        heads.read_down_to(7)
+        self.assertEqual(self.read, [9, 8, 7])
+        heads.read_down_to(8)
+        self.assertEqual(self.read, [9, 8, 7])
+        heads.read_down_to(0)
+        self.assertEqual((sorted(heads), heads.error), (list(range(1, 10)), None))
+
+    def test_a_failed_listing_keeps_what_it_gave(self):
+        heads = self.listing([5], GithubException(403, {"message": "Resource not accessible by personal access token"}, None))
+        heads.read_down_to(0)
+        heads.read_down_to(0)
+        self.assertEqual((list(heads), self.read), ([5], [5]))
+        self.assertTrue(heads.error.startswith("GithubException: 403"))
+
+    def test_any_failure_of_the_listing_is_named(self):
+        """A listing that raised gives nothing more, so the pull requests after it get no branches, which `error` tells."""
+        heads = self.listing([5, 4], RuntimeError("Github server redirected from https protocol to , please correct ..."))
+        heads.read_down_to(0)
+        heads.read_down_to(0)
+        self.assertEqual(sorted(heads), [4, 5])
+        self.assertTrue(heads.error.startswith("RuntimeError: Github server redirected"))
+
+
+def listed_release(i, tag, published, prerelease=False):
+    return {"id": i, "tag_name": tag, "published_at": published, "draft": False, "prerelease": prerelease, "html_url": tag}
+
+
+class ReleaseCutOffTest(unittest.TestCase):
+    def test_releases_before_the_earliest_merge_are_not_compared(self):
+        listing = [listed_release(1, "v1", "2024-01-01T00:00:00Z"), listed_release(2, "v2", "2024-02-01T00:00:00Z"),
+                   listed_release(3, "v3", "2024-03-01T00:00:00Z")]
+        asked = []
+
+        def request(verb, url, parameters=None):
+            if url.endswith("/releases"):
+                return {}, listing
+            asked.append(url.split("/compare/")[1])
+            return {}, {"commits": [{"sha": url.split("...")[1]}]}
+        repo = SimpleNamespace(url="https://api.github.com/repos/o/r", _requester=SimpleNamespace(requestJsonAndCheck=request))
+        get_data._reset_enrichment()
+        releases = get_data._get_releases(repo, get_data._parse_time("2024-01-15T00:00:00Z"))
+        self.assertEqual(asked, ["v1...v2", "v2...v3"])
+        self.assertEqual([r["commits"] for r in releases], [None, ["v2"], ["v3"]])
+        self.assertEqual(get_data._enrichment["releases_without_commits"], [])
+        asked.clear()
+        self.assertEqual([r["commits"] for r in get_data._get_releases(repo, None)], [None, None, None])   # no merge
+        self.assertEqual(asked, [])
+
+    def test_a_comparison_cut_at_10000_commits_is_listed(self):
+        listing = [listed_release(1, "v1", "2024-01-01T00:00:00Z"), listed_release(2, "v2", "2024-02-01T00:00:00Z"),
+                   listed_release(3, "v3", "2024-03-01T00:00:00Z")]
+
+        def request(verb, url, parameters=None):
+            if url.endswith("/releases"):
+                return {}, listing
+            if "/v1...v2" in url:   # two pages, the newest 3 of 5 commits
+                if parameters:
+                    return {"link": '<https://api.github.com/repos/o/r/compare/v1...v2?page=2>; rel="next"'}, {"ahead_by": 5, "commits": [{"sha": "c"}, {"sha": "d"}]}
+                return {}, {"ahead_by": 5, "commits": [{"sha": "e"}]}
+            return {}, {"ahead_by": 1, "commits": [{"sha": "f"}]}
+        repo = SimpleNamespace(url="https://api.github.com/repos/o/r", _requester=SimpleNamespace(requestJsonAndCheck=request))
+        get_data._reset_enrichment()
+        releases = get_data._get_releases(repo, get_data._parse_time("2024-01-15T00:00:00Z"))
+        self.assertEqual([r["commits"] for r in releases], [None, ["c", "d", "e"], ["f"]])
+        self.assertEqual(get_data._enrichment["releases_capped"], {"v2": "3 of 5 commits listed"})
+
+        def failing_later(verb, url, parameters=None):   # the releases are then unavailable, and none is listed as cut
+            if "/v2...v3" in url:
+                raise GithubException(502, {"message": "Server Error"}, None)
+            return request(verb, url, parameters)
+        repo._requester.requestJsonAndCheck = failing_later
+        get_data._reset_enrichment()
+        with self.assertRaises(GithubException):
+            get_data._get_releases(repo, get_data._parse_time("2024-01-15T00:00:00Z"))
+        self.assertEqual((get_data._enrichment["releases_capped"], get_data._enrichment["releases_without_commits"]), ({}, []))
+
+    def test_a_release_published_before_the_merge_is_passed_over(self):
+        """A full release published before the merge lists its commit (its tag moved later): the merge gets the first
+        release and the first full release published after it."""
+        merged = issue(30, "2024-06-01T00:00:00Z", [{"event": "merged", "created_at": "2024-06-03T00:00:00Z", "actor": ALICE, "commit_id": "m"},
+                                                    {"event": "closed", "created_at": "2024-06-03T00:00:00Z", "actor": ALICE}],
+                       pull_request={"url": "p"})
+        releases = [dict(listed_release(1, "v1", "2024-06-01T00:00:00Z"), commits=["m"]),
+                    dict(listed_release(2, "v2-rc", "2024-06-05T00:00:00Z", True), commits=["m"]),
+                    dict(listed_release(3, "v2", "2024-06-10T00:00:00Z"), commits=["m"])]
+        db, summary = extract(tempfile.mkdtemp(), issues=[merged], releases=releases)
+        got = [(d, ts, [o for q, o in links if q == "release"]) for d, ts, _, links in event_rows(db, "prereleased") + event_rows(db, "released")]
+        self.assertEqual(got, [("prereleased (#30)", "2024-06-05T00:00:00Z", ["release:v2-rc"]),
+                               ("released (#30)", "2024-06-10T00:00:00Z", ["release:v2"])])
+        self.assertEqual(summary["releases"], {"released": 1, "prereleased": 1, "published_before_the_merge": 1, "published": 3})
+
+
+class ProfileOutageTest(unittest.TestCase):
+    def lookups(self, error):
+        posts = []
+
+        class Requester:
+            graphql_url = "https://api.github.com/graphql"
+
+            def requestJsonAndCheck(self, verb, url, input=None):
+                posts.append(len(input["variables"]["ids"]))
+                raise error
+
+        class Client:
+            requester = Requester()
+
+            def get_user_by_id(self, user_id):
+                return SimpleNamespace(raw_data={"id": user_id})
+        get_data._reset_profile_cache()
+        accounts = [SimpleNamespace(raw_data={"event": "commented", "actor": {"id": i, "node_id": f"N{i}", "type": "User"}})
+                    for i in range(1, 151)]
+        with patch.object(get_data, "_github_client", lambda token: Client()):
+            get_data._register_accounts({}, accounts)
+            self.assertEqual(get_data._get_user_data(1, "token"), {"id": 1})   # from REST
+        get_data._reset_profile_cache()
+        return posts
+
+    def test_an_outage_ends_the_lookups(self):
+        self.assertEqual(self.lookups(requests.exceptions.ConnectionError("down")), [100])
+
+    def test_another_error_goes_on_with_the_next_batch(self):
+        self.assertEqual(self.lookups(GithubException(403, {"message": "Forbidden"}, None)), [100, 50])
+
+    def test_a_fault_in_the_code_is_raised(self):
+        with self.assertRaises(KeyError):
+            self.lookups(KeyError("bug"))
+
+
+class ScopeTest(unittest.TestCase):
+    """Without the scope read:project, GraphQL refuses the project of board events, or board events as a whole: what it
+    refuses is left out, and the other details are still added."""
+
+    TYPES = [("ADDED_TO_PROJECT_V2_EVENT", "AddedToProjectV2Event"), ("CONNECTED_EVENT", "ConnectedEvent")]
+
+    def details(self, refuse):
+        """`_set_details` on an issue with a board event and a link, with a GraphQL that refuses the fields at the columns
+        that `refuse(line)` gives (0 for none)."""
+        raws = [{"event": "added_to_project_v2", "node_id": "A1"}, {"event": "connected", "node_id": "C1"}]
+        queries = []
+
+        def graphql(requester, query, variables, attempts=5, missing_ok=False):
+            queries.append(query)
+            locations = [{"line": i + 1, "column": column} for i, line in enumerate(query.split("\n")) for column in [refuse(line)] if column]
+            if locations:
+                raise get_data._InsufficientScopes([{"type": "INSUFFICIENT_SCOPES", "locations": locations,
+                                                     "message": "Your token has not been granted the required scopes"}], query)
+            nodes = [{"__typename": "ConnectedEvent", "id": "C1", "subject": graphql_item(5), "source": graphql_item(9, "PullRequest")}]
+            if "AddedToProjectV2Event" in query:
+                nodes.append(dict({"__typename": "AddedToProjectV2Event", "id": "A1", "wasAutomated": False},
+                                  **({"project": {"number": 7, "title": "Board", "url": "u"}} if "project {" in query else {})))
+            return {"p0": {"issueOrPullRequest": {"timelineItems": {"totalCount": len(nodes), "pageInfo": {"hasNextPage": False},
+                                                                     "nodes": nodes}}}}
+        get_data._reset_enrichment()
+        with patch.object(get_data, "_graphql", graphql), patch.object(get_data, "_types_of", lambda requester, kind: self.TYPES):
+            get_data._set_details(None, "owner", "repo", [({"number": 5}, raws)])
+        return raws, queries
+
+    def test_the_project_field_refused(self):
+        raws, queries = self.details(lambda line: line.find("project {") + 1 if line.startswith("... on AddedToProjectV2Event") else 0)
+        self.assertEqual(get_data._enrichment["refused_for_scope"], ["project"])
+        self.assertEqual(raws[0]["details"], {"automated": False})
+        self.assertEqual(raws[1]["details"]["target"]["number"], 9)
+        self.assertEqual((len(queries), "project {" in queries[1]), (2, False))
+
+    def test_board_events_refused(self):
+        raws, queries = self.details(lambda line: 1 if line in ("ADDED_TO_PROJECT_V2_EVENT,", "ADDED_TO_PROJECT_V2_EVENT") else 0)
+        self.assertEqual(get_data._enrichment["refused_for_scope"], ["AddedToProjectV2Event"])
+        self.assertNotIn("details", raws[0])
+        self.assertEqual(dict(get_data._enrichment["events_without_details"]), {"added_to_project_v2": 1})
+        self.assertEqual(raws[1]["details"]["target"]["number"], 9)
+
+    def test_another_refusal_is_raised(self):
+        with self.assertRaises(get_data._InsufficientScopes):
+            self.details(lambda line: 1 if line.startswith("query {") else 0)
+
+
+class OmissionWarningTest(unittest.TestCase):
+    def test_nothing_left_out_prints_nothing(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            extract(tempfile.mkdtemp(), issues=ISSUES[:1])
+        self.assertNotIn("WARNING: ", out.getvalue().replace("WARNING: Skipping", ""))
+
+    def test_every_omission_is_printed(self):
+        enrichment = dict(items_without_additions={3: "RetryError: too many 502 error responses", 2: "RetryError"},
+                          review_lists_unavailable={5: "GitHub error: 403"}, releases_unavailable="GitHub error: 403",
+                          branches_unavailable="GitHub error: 403", refused_for_scope=["project", "AddedToProjectV2Event"],
+                          releases_capped={"v2.0.0": "10000 of 19772 commits listed"})
+        summary = dict(enrichment=enrichment, completed_timelines=dict(items_not_completed={7: "GitHub error: 502"}),
+                       links_unresolved={"12 source": "GitHub error: 502"})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            extractor._warn_of_omissions(summary)
+        lines = [line.split("WARNING: ", 1)[1] for line in out.getvalue().splitlines()]
+        self.assertEqual(lines, [
+            "Items mapped without the GraphQL additions: 2 (see the summary), the first (3): RetryError: too many 502 error responses",
+            "Items whose timeline was not completed: 1 (see the summary), the first (7): GitHub error: 502",
+            "Pull requests without the reviews that only the review list has: 1 (see the summary), the first (5): GitHub error: 403",
+            "Links to items not made: 1 (see the summary), the first (12 source): GitHub error: 502",
+            "Releases whose comparison GitHub cut at 10,000 commits: 1 (see the summary), the first (v2.0.0): 10000 of 19772 commits listed",
+            "No released or prereleased events, the release listing failed: GitHub error: 403",
+            "Pull requests left without branches, the pull request listing failed: GitHub error: 403",
+            "GraphQL refused for lack of a token scope (such as read:project), and the event details leave out: project, AddedToProjectV2Event"])
+
+
+# A small Stack't database that does not come from GitHub: type names with spaces, capitals and hyphens, an object type
+# and an event type without attributes, attributes first set after the object's first value, a repeated unchanged value,
+# a value without a time, a duplicated event-to-object link and a removed object-to-object relation.
+STACKT = """
+create table object_types (id integer, description varchar);
+insert into object_types values (1,'Purchase Order'),(2,'goods-receipt'),(3,'vendor'),(4,'item');
+create table object_attributes (id integer, object_type_id integer, description varchar, datatype varchar);
+insert into object_attributes values (10,1,'amount','double'),(11,1,'status','varchar'),(12,1,'approved','boolean'),
+  (13,1,'due','timestamp'),(14,2,'qty','integer'),(15,4,'name','varchar');
+create table objects (id integer, object_type_id integer, description varchar);
+insert into objects values (100,1,'PO1'),(101,1,'PO2'),(102,2,'GR1'),(103,3,'V1'),(104,4,'I1'),(105,4,'I2');
+create table object_attribute_values (id integer, object_id integer, object_attribute_id integer, timestamp timestamp, attribute_value varchar);
+insert into object_attribute_values values (200,100,10,'2024-01-01 10:00:00','100.5'),(201,100,11,'2024-01-01 10:00:00','open'),
+  (202,100,11,'2024-01-03 09:00:00','approved'),(203,100,11,'2024-01-04 09:00:00','approved'),(204,100,12,'2024-01-03 09:00:00','true'),
+  (205,100,13,'2024-01-02 00:00:00','2024-02-01 00:00:00'),(206,101,10,null,'50'),(207,102,14,'2024-01-05 12:00:00','7'),
+  (208,104,15,'2024-01-01 08:00:00','bolt'),(209,104,15,'2024-01-06 08:00:00','bolt M8');
+create table event_types (id integer, description varchar);
+insert into event_types values (20,'Create Order'),(21,'receive-goods'),(22,'pay');
+create table event_attributes (id integer, event_type_id integer, description varchar, datatype varchar);
+insert into event_attributes values (30,20,'channel','varchar'),(31,20,'total','double'),(32,21,'qty','integer');
+create table events (id integer, event_type_id integer, timestamp timestamp, description varchar);
+insert into events values (300,20,'2024-01-01 10:00:00','create PO1'),(301,20,'2024-01-02 11:00:00','create PO2'),
+  (302,21,'2024-01-05 12:00:00','receive GR1'),(303,22,'2024-01-07 15:00:00','pay PO1');
+create table event_attribute_values (id integer, event_id integer, event_attribute_id integer, attribute_value varchar);
+insert into event_attribute_values values (400,300,30,'web'),(401,300,31,'100.5'),(402,301,30,'phone'),(403,302,32,'7');
+create table relation_qualifiers (id integer, description varchar, datatype varchar);
+insert into relation_qualifiers values (50,'created','varchar'),(51,'contains','varchar'),(52,'supplied by','varchar'),(53,'pays','varchar');
+create table event_to_object (id integer, event_id integer, object_id integer, qualifier_id integer, qualifier_value varchar);
+insert into event_to_object values (500,300,100,50,'created'),(501,301,101,50,'created'),(502,302,102,50,'created'),
+  (503,302,100,51,'contains'),(504,303,100,53,'pays'),(505,303,100,53,'pays');
+create table object_to_object (id integer, source_object_id integer, target_object_id integer, qualifier_id integer, timestamp timestamp, qualifier_value varchar);
+insert into object_to_object values (600,100,104,51,'2024-01-01 10:00:00','contains'),(601,100,103,52,'2024-01-01 10:00:00','supplied by'),
+  (602,100,105,51,'2024-01-01 10:00:00','contains'),(603,100,105,51,'2024-01-02 10:00:00',null);
+create table event_to_object_attribute_value (id integer, event_id integer, object_attribute_value_id integer, qualifier_id integer, qualifier_value varchar);
+"""
+
+
+class OtherSourceExportTest(unittest.TestCase):
+    """The OCEL 2.0 export of Stack't data from other sources than GitHub."""
+
+    def export(self, sql="", sqlite=None):
+        folder = tempfile.mkdtemp()
+        db, sqlite = os.path.join(folder, "log.duckdb"), sqlite or os.path.join(folder, "log.sqlite")
+        with duckdb.connect(db) as con:
+            con.sql(STACKT + sql)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            pystackt.export_to_ocel2(db, "main", "ocel2", sqlite)
+        self.output = out.getvalue()
+        return sqlite3.connect(sqlite)
+
+    def test_an_attribute_first_set_later_is_a_change(self):
+        with closing(self.export()) as lite:
+            got = lite.execute("""select ocel_time, ocel_changed_field, amount, approved, due, status from object_purchase_order
+                where ocel_id = '100' order by ocel_time, ocel_changed_field nulls first""").fetchall()
+            self.assertEqual(lite.execute("select ocel_time, amount from object_purchase_order where ocel_id = '101'").fetchall(),
+                             [("1970-01-01 00:00:00", 50.0)])
+        self.assertEqual(got, [("2024-01-01 10:00:00", None, 100.5, None, None, "open"),
+                               ("2024-01-02 00:00:00", "due", None, None, "2024-02-01 00:00:00", None),
+                               ("2024-01-03 09:00:00", "approved", None, 1, None, None),
+                               ("2024-01-03 09:00:00", "status", None, None, None, "approved")])
+
+    def test_type_names_that_would_share_a_table(self):
+        with closing(self.export("""insert into event_types values (23,'create-order'),(24,'object'),(25,'map type');
+                insert into events values (304,23,'2024-01-08 10:00:00','other'),(305,24,'2024-01-08 11:00:00','o'),(306,25,'2024-01-08 12:00:00','m');
+                insert into event_attributes values (33,23,'due date','varchar'),(34,23,'it''s "quoted"','varchar');
+                insert into event_attribute_values values (404,304,33,'soon'),(405,304,34,'yes');
+                insert into object_types values (5,'object'); insert into objects values (106,5,'O1');""")) as lite:
+            self.assertEqual(dict(lite.execute("select ocel_type, ocel_type_map from event_map_type")),
+                             {"Create Order": "create_order", "receive-goods": "receive_goods", "pay": "pay", "create-order": "create_order_2",
+                              "object": "object_2", "map type": "map_type_2"})
+            self.assertEqual(dict(lite.execute("select ocel_type, ocel_type_map from object_map_type"))["object"], "object_2")
+            self.assertEqual(lite.execute('select ocel_id, "due date", "it\'s ""quoted""" from event_create_order_2').fetchall(), [("304", "soon", "yes")])
+            self.assertEqual([lite.execute(f"select count(*) from {t}").fetchone()[0] for t in ("event_create_order", "event_object_2", "event_map_type_2", "object_object_2")],
+                             [2, 1, 1, 1])
+            self.assertEqual(lite.execute("pragma foreign_key_check").fetchall(), [])
+
+    def test_rows_that_ocel_cannot_hold_are_left_out_with_a_warning(self):
+        with closing(self.export("""insert into events values (307,22,null,'pay without a time'),(308,99,'2024-01-08 10:00:00','unknown type');
+                insert into event_to_object values (506,307,101,53,'pays'),(507,303,999,53,'pays'),(508,303,101,98,'unknown qualifier');
+                insert into objects values (107,99,'unknown type');
+                insert into object_to_object values (604,100,107,51,'2024-01-01 10:00:00','contains');""")) as lite:
+            counts = [lite.execute(f"select count(*) from {t}").fetchone()[0] for t in ("event", "object", "event_object", "object_object")]
+            self.assertEqual(lite.execute("pragma foreign_key_check").fetchall(), [])
+        self.assertEqual(counts, [4, 6, 5, 3])
+        self.assertIn("events without a time or a type: 2. objects without a type: 1. event-to-object relations without a qualifier, "
+                      "or to an event or object that is missing or left out: 3. object-to-object relations without a qualifier, or to an "
+                      "object that is missing or left out: 1.", self.output)
+
+    def test_a_repeated_id_is_refused_before_anything_is_written(self):
+        folder = tempfile.mkdtemp()
+        sqlite = os.path.join(folder, "log.sqlite")
+        with self.assertRaisesRegex(ValueError, "main.events has 1 rows"):
+            self.export("insert into events values (303,22,'2024-01-09 00:00:00','same id');", sqlite)
+        self.assertFalse(os.path.exists(sqlite))
+
+    def test_a_failed_write_leaves_no_half_written_log(self):
+        from pystackt.exporters.ocel2 import output_data
+        definitions = output_data._sqlite_column_definitions
+        refusing = lambda table, columns: definitions(table, columns) + (", CHECK (ocel_id = 'none')" if table == "event" else "")
+        folder = tempfile.mkdtemp()
+        new, existing = os.path.join(folder, "new.sqlite"), os.path.join(folder, "existing.sqlite")
+        with closing(sqlite3.connect(existing)) as lite, lite:
+            lite.execute("create table mine (x)")
+        for sqlite in (new, existing):
+            with patch.object(output_data, "_sqlite_column_definitions", refusing), self.assertRaises(duckdb.Error):
+                self.export(sqlite=sqlite)
+        self.assertFalse(os.path.exists(new))
+        with closing(sqlite3.connect(existing)) as lite:
+            self.assertEqual([t for t, in lite.execute("select name from sqlite_master where type = 'table'")], ["mine"])
+
+    def test_a_failed_declaration_leaves_an_existing_file_as_it_was(self):
+        """The tables are declared in one transaction: if that fails, SQLite rolls it back, and the tables of an earlier
+        export in the file stay."""
+        sqlite = os.path.join(tempfile.mkdtemp(), "earlier.sqlite")
+        with closing(sqlite3.connect(sqlite)) as lite, lite:
+            lite.execute("create table event (ocel_id text)")
+            lite.execute("insert into event values ('earlier')")
+            lite.execute("create view object_map_type as select 1 as x")   # DROP TABLE fails on a view
+        with self.assertRaises(sqlite3.OperationalError):
+            self.export(sqlite=sqlite)
+        with closing(sqlite3.connect(sqlite)) as lite:
+            self.assertEqual(lite.execute("select ocel_id from event").fetchall(), [("earlier",)])
+            self.assertEqual(lite.execute("select type, name from sqlite_master order by name").fetchall(),
+                             [("table", "event"), ("view", "object_map_type")])
