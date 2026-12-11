@@ -1,8 +1,10 @@
 import os                                           # Used to check if directory of quack_database exists, and create it if not.
-import duckdb                                       # Used to create DuckDB database file.                   
+import duckdb                                       # Used to create DuckDB database file.
 import time, math                                   # Used to provide feedback on how long data extraction is taking.
+import itertools                                    # Used to read the issue listing in batches.
 from datetime import datetime                       # Used to provide feedback on how long data extraction is taking.
 from github.GithubException import GithubException  # Used to skip issues instead of failing in case of unexpected GitHub API status response
+from types import SimpleNamespace                   # Used to register the accounts of push records for a batch lookup.
 
 from pystackt.utils import (
     _clear_schema
@@ -11,7 +13,23 @@ from pystackt.utils import (
 from pystackt.extractors.github.get_data import (  # uses the PyGithub Python library to access the GitHub REST API to get the data
     _connect_to_github_repo,
     _get_issues,
-    _get_events
+    _get_issue_data,
+    _get_events,
+    _fetch_timeline,
+    _register_accounts,
+    _reset_profile_cache,
+    _reset_completion,
+    _completion,
+    _get_pull_heads,
+    _get_repository_activity,
+    _enrich_batch,
+    _get_releases,
+    _reset_enrichment,
+    _enrichment,
+    _graphql,
+    ADDITION_ERRORS,
+    _failure,
+    _unavailable
 )
 
 from pystackt.extractors.github.class_definitions import ( # defines custom classes to store data (corresponds to final tables)
@@ -31,7 +49,22 @@ from pystackt.extractors.github.map_data import (  # maps the data extracted via
     _get_object_user, 
     _link_object_to_object, 
     _new_timeline_event,
-    _new_object_commit
+    _new_object_commit,
+    _nested,
+    _source_repository,
+    _number_from_url,
+    _get_object_external_issue,
+    _link_cross_reference,
+    _apply_title_history,
+    _assign_pushes,
+    _while_open,
+    _map_pushes,
+    _parse_time,
+    _link_named,
+    _map_details,
+    _new_pull_request_attributes,
+    _map_releases,
+    _time_at_first_use
 )
 
 from pystackt.extractors.github.output_data import (   # converts custom class objects to dataframes (polars)
@@ -39,14 +72,29 @@ from pystackt.extractors.github.output_data import (   # converts custom class o
     _extract_dataframe
 )
 
+
 def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                    max_issues:int,save_after_num_issues:int=5000,
-                   quack_db:str="./quack.duckdb",schema:str="main"):
+                   quack_db:str="./quack.duckdb",schema:str="main",
+                   only_closed:bool=True,push_records:bool=False) -> dict:
     """
     Uses Github access token to extract event data related from issues in specified GitHub repository (`repo_owner`/`repo_name`),
-    and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed.
-    If max_issues is None, all issues are returned.
-    Progress updates will be printed every 1% progress and every 5 minutes.
+    and store it in a DuckDB database file (`quack_db`). Returns the `max_issues` most recent issues that are currently closed
+    (or, with `only_closed=False`, the most recent issues in any state). If max_issues is None, all issues are returned.
+    Progress updates will be printed every 1% progress and every 5 minutes. The log is also saved every
+    `save_after_num_issues` items, without what is added after the last item (the links between items, the release
+    events, the commit links and the times of first use).
+
+    Issues and pull requests are objects of their own types. Their timelines are completed past GitHub's listing limits,
+    with the reviews that only the review list has, and with what GraphQL adds: event details, command lines as first
+    written, the GitHub App behind an event, each pull request's branches and diff, and release events. `push_records`
+    adds the updates of pull request branches from the repository's activity record. The documentation of
+    `get_github_log` lists every object, event, attribute and qualifier, and what GitHub cannot give.
+
+    Returns a summary: the issues skipped because of an error (number -> message), the push record counts, the
+    completed timelines (`completed_timelines`), the releases (`releases`), the counts of what GraphQL and the review
+    list added and what failed (`enrichment`), and the links not made (`links_unresolved`). What was left out is also
+    printed as a warning at the end (see `_warn_of_omissions`).
     """
 
     # Check if DuckDB database is available first. Don't connect to the database while the script is running!
@@ -54,7 +102,8 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 
     # Ensure directory exists
     directory = os.path.dirname(quack_db)
-    os.makedirs(directory, exist_ok=True)
+    if directory:   # a bare file name is in the working directory
+        os.makedirs(directory, exist_ok=True)
 
     con = duckdb.connect(quack_db)
     con.close()
@@ -62,11 +111,16 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     print(f"    (Or, if you like living on the edge, at least disconnect before the script tries writing to it.)")
 
 
-    # Connect to repository
+    # Connect to repository. Its full name as GitHub writes it is the one that payloads use: the name
+    # given may differ in case, or be a former name of a renamed repository, which GitHub redirects.
     repo = _connect_to_github_repo(GITHUB_ACCESS_TOKEN,repo_owner,repo_name)
+    repository = repo.full_name
 
     # Initiate global id used to generate unique integer id's
     _initiate_global_id()
+    _reset_profile_cache()
+    _reset_completion()
+    _reset_enrichment()
 
     # Initiate dictionaries to store data
     object_types = _initiate_object_types()
@@ -75,6 +129,14 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     object_attribute_values = {}
 
     existing_users = {} # aditional dictionary used to check if a user already exists as an object
+    existing_commits = {}       # sha -> commit object, used to create one object per commit
+    issue_objects = {}          # item number -> `issue` or `pull_request` object, to link cross-references within the repository
+    pending_commit_links = {}   # event id -> (event, sha, qualifier, description), linked to the commit object after the loop
+    external_issues = {}        # url -> external_issue object
+    pending_references = {}     # event id -> (event, referenced item's object, source payload), resolved after the loop
+    pending_targets = {}        # (event id, qualifier) -> (event, item payload, qualifier), the items that event details refer to
+    named = {}                  # (type, key) -> project, issue_type, release or file object
+    merges = {}                 # pull request id -> (pull request object, merge commit SHA, time of the merge), for the releases
 
     event_types = {}
     events = {}
@@ -90,21 +152,51 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     print(f"Start extraction of object-centric event data from {max_issues if max_issues is not None else "all"} issues of repository {repo_owner}/{repo_name} using GitHub REST API via PyGitHub library.")
     print("Status updates will be displayed every 1% progress and every 5 minutes. While you wait, you can read about GitHub API rate limits here: https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api")
 
+    # the branches of pull requests (read as far as the extracted items need, see `_PullHeads`), and the updates of
+    # branches from the repository activity list, which need the branches of every pull request
+    heads = _get_pull_heads(repo)
+    pushes = {}
+    summary = {'skipped':{}}
+    if push_records:
+        heads.read_down_to(0)
+        activity = _get_repository_activity(repo)
+        pushes = _assign_pushes(heads,activity,repository)
+        summary['push_records'] = {'activity_records':len(activity),
+                                   'first_record':min((r['timestamp'] for r in activity if r.get('timestamp')),default=None),
+                                   'pull_requests':len(heads),'pull_requests_with_updates':sum(1 for p in pushes.values() if p),
+                                   'pushed':0,'force_push_matched':0}
+        print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Push records: {summary['push_records']}")
+        _register_accounts({},[SimpleNamespace(raw_data={'actor':r.get('actor')}) for records in pushes.values() for r in records])
+
     # get list of issues
-    issues,num_issues = _get_issues(repo,max_issues)
+    issues,num_issues = _get_issues(repo,max_issues,only_closed,summary['skipped'])
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Starting data extraction for approximately {num_issues} issues ...")
+
+    # dictionaries that grow while an issue is mapped, used to undo a partially mapped issue
+    growing_tables = [objects,object_attribute_values,existing_users,event_types,events,event_attributes,
+                      event_attribute_values,event_to_object,object_to_object,event_to_object_attribute_value,
+                      object_types,object_attributes,relation_qualifiers,issue_objects,external_issues,pending_references,
+                      pending_commit_links,existing_commits,pending_targets,named,merges]
+
+    def item_or_external(source):
+        # the item that a cross-reference or event details refer to: the extracted item, or else an external_issue object
+        same = (_source_repository(source) or '').lower() == repository.lower()
+        found = issue_objects.get(source.get('number') or _number_from_url(source.get('html_url'))) if same else None
+        return found if found is not None else _get_object_external_issue(source,external_issues,object_types,objects,
+            object_attributes,object_attribute_values,existing_users,relation_qualifiers,object_to_object,GITHUB_ACCESS_TOKEN)
 
     print_counter = 0
     perc_done = 0
     seconds_done = 0
     start_time = time.time()
-    for issue in issues:
-        issue_data = issue.raw_data
+    for issue_data,timeline in _issues_with_timelines(issues,repo):
         issue_number = issue_data.get('number')
-        
+        table_sizes = [len(table) for table in growing_tables]
+
         try:
-            # new "issue" object with attributes
+            # new "issue" or "pull_request" object with attributes
             issue_object = _new_object_issue(issue_data,object_types,objects,object_attributes,object_attribute_values)
+            issue_objects[issue_number] = issue_object
 
             # new "created" event
             created_event = _new_event_created(issue_data,event_types,events,event_attributes,event_attribute_values)
@@ -121,11 +213,15 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
             # link "user" object to "issue" object
             link_user_to_issue = _link_object_to_object(issue_object,user_object,created_event.timestamp,'created',"created by",relation_qualifiers,object_to_object)
 
-            # get list of timeline events
-            timeline = _get_events(issue)
-
+            renames,forced_events,state_changes,base_changes = [],[],[],[]
+            # the state each dismissed review was submitted with (its `reviewed` event shows `dismissed` instead)
+            submitted_states = {_nested(event.raw_data,'dismissed_review','review_id'):_nested(event.raw_data,'dismissed_review','state')
+                                for event in timeline if _nested(event.raw_data,'dismissed_review','state')}
+            # timeline events, fetched by _issues_with_timelines (an error while fetching is raised here)
             for timeline_event in timeline:
                 timeline_event_data = timeline_event.raw_data
+                if timeline_event_data.get('event') == 'reviewed' and timeline_event_data.get('id') in submitted_states:
+                    timeline_event_data = dict(timeline_event_data,state=submitted_states[timeline_event_data['id']])
 
                 # new event (type determined by timeline_event_data) and user data related to the event
                 new_event,event_user_data = _new_timeline_event(issue_object,timeline_event_data,event_types,events,event_attributes,event_attribute_values,return_user_data=True)
@@ -134,16 +230,42 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                     # link "issue" object to new event
                     _link_event_to_object(new_event,issue_object,'timeline_event',new_event.event_type_description,relation_qualifiers,event_to_object)
 
+                    if new_event.event_type_description == 'renamed':
+                        renames.append((new_event.timestamp,_nested(timeline_event_data,'rename','from'),_nested(timeline_event_data,'rename','to')))
+                    if new_event.event_type_description == 'head_ref_force_pushed':
+                        forced_events.append(new_event)
+                    if new_event.event_type_description in ('closed','reopened'):
+                        state_changes.append((_parse_time(new_event.timestamp),new_event.event_type_description))
+                    if new_event.event_type_description == 'referenced' and timeline_event_data.get('commit_id'):
+                        pending_commit_links[new_event.id] = (new_event,timeline_event_data['commit_id'],'commit',"commit that made the reference")
+                    if new_event.event_type_description == 'merged' and timeline_event_data.get('commit_id'):
+                        merges[issue_object.id] = (issue_object,timeline_event_data['commit_id'],new_event.timestamp)
+                    if timeline_event_data.get('details'):
+                        _map_details(new_event,timeline_event_data,pending_targets,named,object_types,objects,object_attributes,
+                                     object_attribute_values,relation_qualifiers,event_to_object)
+                        if new_event.event_type_description in ('base_ref_changed','automatic_base_change_succeeded'):
+                            base_changes.append((new_event.timestamp,timeline_event_data['details'].get('base_from'),
+                                                 timeline_event_data['details'].get('base_to')))
+
+                    source = _nested(timeline_event_data,'source','issue')
+                    if new_event.event_type_description == "cross-referenced" and source:
+                        if (_source_repository(source) or '').lower() == repository.lower():
+                            # the referencing item may be extracted later (items are processed newest first)
+                            pending_references[new_event.id] = (new_event,issue_object,source)
+                        else:
+                            _link_cross_reference(new_event,issue_object,item_or_external(source),relation_qualifiers,
+                                                  event_to_object,object_to_object)
+
                     if new_event.event_type_description == "committed":
                         # create new commit object
-                        commit_object = _new_object_commit(timeline_event_data,object_types,objects,object_attributes,object_attribute_values)
+                        commit_object = _new_object_commit(timeline_event_data,object_types,objects,object_attributes,object_attribute_values,existing_commits)
 
                         # link "commit" object to new event
                         _link_event_to_object(new_event,commit_object,'timeline_event',new_event.event_type_description,relation_qualifiers,event_to_object)
 
                     for key,value in event_user_data.items():
                         if value is not None:
-                            if key in ('requested_team'): # user and team are different object types, but used similarly which is why they are lumped together as users here
+                            if key == 'requested_team': # user and team are different object types, but used similarly which is why they are lumped together as users here
                                 event_user_object = _get_object_user(value,existing_users,object_types,objects,object_attributes,object_attribute_values,GITHUB_ACCESS_TOKEN,is_team=True)
                             else:
                                 event_user_object = _get_object_user(value,existing_users,object_types,objects,object_attributes,object_attribute_values,GITHUB_ACCESS_TOKEN,is_team=False)
@@ -165,12 +287,29 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
                                     # remove "assignee" link between "issue" and "user"
                                     _link_object_to_object(issue_object,event_user_object,new_event.timestamp,key,None,relation_qualifiers,object_to_object)
         
+            _apply_title_history(issue_object,renames,object_attributes,object_attribute_values)
+            if issue_object.object_type_description == 'pull_request':
+                heads.read_down_to(issue_number)
+                _new_pull_request_attributes(issue_object,issue_data,heads.get(issue_number) or {},base_changes,named,object_types,
+                                             objects,object_attributes,object_attribute_values,relation_qualifiers,object_to_object)
+            records = _while_open(pushes.get(issue_number,[]),state_changes)
+            if records:
+                counts = _map_pushes(issue_object,records,forced_events,pending_commit_links,existing_users,event_types,
+                                     events,event_attributes,event_attribute_values,object_types,objects,object_attributes,
+                                     object_attribute_values,relation_qualifiers,event_to_object,GITHUB_ACCESS_TOKEN)
+                for key,value in counts.items():
+                    summary['push_records'][key] += value
+
         except GithubException as e:
-            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    ⚠️ Skipping issue #{issue_number} due to GitHub error: {e}")
+            _undo_partial_issue(growing_tables,table_sizes)
+            summary['skipped'][issue_number] = f"GitHub error: {e}"
+            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    WARNING: Skipping issue #{issue_number} due to GitHub error: {e}")
             continue
 
         except Exception as e:
-            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    ⚠️ Skipping issue #{issue_number} due to unexpected error while processing: {e}")
+            _undo_partial_issue(growing_tables,table_sizes)
+            summary['skipped'][issue_number] = f"unexpected error: {e}"
+            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    WARNING: Skipping issue #{issue_number} due to unexpected error while processing: {e}")
             continue
 
         # keep user informed about progress
@@ -215,33 +354,103 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
 
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Data extraction done! (Final percentage can differ from 100% since it's calculated based on the initial estimate of the number of issues.)")
 
-    ## Store the result (includes print statements)
-    _store_result(
-        object_types=object_types,
-        objects=objects,
-        object_attributes=object_attributes,
-        object_attribute_values=object_attribute_values,
-        event_types=event_types,
-        events=events,
-        event_attributes=event_attributes,
-        event_attribute_values=event_attribute_values,
-        relation_qualifiers=relation_qualifiers,
-        event_to_object=event_to_object,
-        object_to_object=object_to_object,
-        event_to_object_attribute_value=event_to_object_attribute_value,
-        repo_owner=repo_owner,
-        repo_name=repo_name,
-        quack_db=quack_db,
-        schema=schema
-    )
-        
+    # After the last item. A request that fails here leaves out only what it was for (an unresolved link, listed in
+    # `links_unresolved`, or the releases), and everything mapped is stored even if something else fails.
+    summary['links_unresolved'] = {}
+    try:
+        # cross-references made by items of this repository, and the items that event details refer to
+        for new_event,issue_object,source in pending_references.values():
+            _or_listed(growing_tables,summary['links_unresolved'],f"{new_event.id} source",lambda: _link_cross_reference(
+                new_event,issue_object,item_or_external(source),relation_qualifiers,event_to_object,object_to_object))
+        for new_event,target,qualifier in pending_targets.values():
+            _or_listed(growing_tables,summary['links_unresolved'],f"{new_event.id} {qualifier}",lambda: _link_named(
+                new_event,item_or_external(target),qualifier,qualifier.replace('_',' '),relation_qualifiers,event_to_object))
+
+        # merged pull requests get the first release that contains their merge commit, of the releases published since
+        # the earliest merge (see `_get_releases`)
+        merged_since = min((_parse_time(merged_at) for _,_,merged_at in merges.values()),default=None)
+        try:
+            releases = _get_releases(repo,merged_since)
+        except ADDITION_ERRORS as e:
+            releases = []
+            _enrichment['releases_unavailable'] = _failure(e)
+        summary['releases'] = dict(_map_releases(releases,merges,named,event_types,events,event_attributes,event_attribute_values,
+                                                 object_types,objects,object_attributes,object_attribute_values,relation_qualifiers,
+                                                 event_to_object),published=len(releases))
+        _time_at_first_use(named,events,event_to_object,object_to_object,object_attribute_values,relation_qualifiers)
+
+        # `referenced` events get the commit that made the reference, and `pushed` events the commit at the branch head.
+        # Linked only when that commit is one of the extracted commits (of any item, hence after the loop).
+        for new_event,sha,qualifier,description in pending_commit_links.values():
+            commit_object = existing_commits.get(sha)
+            if commit_object is not None:
+                _link_named(new_event,commit_object,qualifier,description,relation_qualifiers,event_to_object)
+        if push_records:
+            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Push records: {summary['push_records']['pushed']} pushed events, "
+                  f"{summary['push_records']['force_push_matched']} force-pushes matched to the timeline's head_ref_force_pushed events.")
+    finally:
+        ## Store the result (includes print statements)
+        _store_result(
+            object_types=object_types,
+            objects=objects,
+            object_attributes=object_attributes,
+            object_attribute_values=object_attribute_values,
+            event_types=event_types,
+            events=events,
+            event_attributes=event_attributes,
+            event_attribute_values=event_attribute_values,
+            relation_qualifiers=relation_qualifiers,
+            event_to_object=event_to_object,
+            object_to_object=object_to_object,
+            event_to_object_attribute_value=event_to_object_attribute_value,
+            repo_owner=repo_owner,
+            repo_name=repo_name,
+            quack_db=quack_db,
+            schema=schema
+        )
+    _enrichment['branches_unavailable'] = heads.error
+
+    # timelines that may have reached GitHub's limit on listed issue events, completed (see `_complete_timeline`)
+    summary['completed_timelines'] = dict(_completion,items_completed=sorted(_completion['items_completed']),
+                                          events_added=dict(_completion['events_added']),
+                                          types_unavailable=sorted(_completion['types_unavailable']))
+    summary['enrichment'] = dict(_enrichment,events_with_details=dict(_enrichment['events_with_details']),
+                                 events_without_details=dict(_enrichment['events_without_details']))
+    print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Completed timelines: {summary['completed_timelines']['items_completed']}, "
+          f"events added: {summary['completed_timelines']['events_added']}")
+    _warn_of_omissions(summary)
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    All done!")
+    return summary
+
+
+def _warn_of_omissions(summary:dict) -> None:
+    """Prints what was left out because a request failed, as listed in the summary."""
+
+    enrichment,completion = summary['enrichment'],summary['completed_timelines']
+    listed = [('Items mapped without the GraphQL additions',enrichment['items_without_additions']),
+              ('Items whose timeline was not completed',completion['items_not_completed']),
+              ('Pull requests without the reviews that only the review list has',enrichment['review_lists_unavailable']),
+              ('Links to items not made',summary['links_unresolved']),
+              ('Releases whose comparison GitHub cut at 10,000 commits',enrichment['releases_capped'])]
+    for what,failures in listed:
+        if failures:
+            key,message = next(iter(failures.items()))
+            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    WARNING: {what}: {len(failures)} (see the summary), "
+                  f"the first ({key}): {message}")
+    for what,message in [('No released or prereleased events, the release listing failed',enrichment['releases_unavailable']),
+                         ('Pull requests left without branches, the pull request listing failed',enrichment['branches_unavailable'])]:
+        if message:
+            print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    WARNING: {what}: {message}")
+    if enrichment['refused_for_scope']:
+        print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    WARNING: GraphQL refused for lack of a token scope (such as "
+              f"read:project), and the event details leave out: {', '.join(enrichment['refused_for_scope'])}")
 
 
 def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_attribute_values:dict,
                   event_types:dict,event_attributes:dict,events:dict,event_attribute_values:dict,
                   relation_qualifiers:dict,event_to_object:dict,object_to_object:dict,event_to_object_attribute_value:dict,
                   repo_owner:str,repo_name:str,quack_db:str="./quack.duckdb",schema:str="main") -> None:
+    """Stores all tables in `schema` of `quack_db`."""
     ## Store the result
     print(f"{datetime.now().strftime("%d-%m-%Y %H:%M")}    Saving object-centric event data extracted from {repo_owner}/{repo_name} to DuckDB database file {quack_db}, schema {schema}.")
     tables_to_store = [['object_types',object_types],
@@ -258,13 +467,100 @@ def _store_result(object_types:dict,object_attributes:dict,objects:dict,object_a
                     ['event_to_object_attribute_value',event_to_object_attribute_value],
                     ]
     
-    _clear_schema(quack_db,schema)
+    # One connection for the whole save. Re-opening the file for every table can fail on Windows when another
+    # process (for example a virus scanner) briefly holds the file that was just closed.
+    with duckdb.connect(quack_db) as con:
+        _clear_schema(quack_db,schema,con=con)
+        for tbl in tables_to_store:
+            _dataframe_to_persistent_duckdb(
+                df_records=_extract_dataframe(tbl[1]),
+                table_name=tbl[0],
+                schema_name=schema,
+                con=con
+                )
+            print(f"    Table {tbl[0]} ({len(tbl[1])} records) done.")
 
-    for tbl in tables_to_store:
-        _dataframe_to_persistent_duckdb(
-            df_records=_extract_dataframe(tbl[1]),
-            table_name=tbl[0],
-            duckdb_file_name=quack_db,
-            schema_name=schema
-            )
-        print(f"    Table {tbl[0]} ({len(tbl[1])} records) done.")
+
+# Number of items whose timelines are fetched before the first of them is mapped. The accounts that appear in
+# these items are then looked up in one request per 100 accounts instead of one request per account.
+LOOKAHEAD = 100
+
+
+def _issues_with_timelines(issues,repo):
+    """Yields `(issue_data, timeline)` in listing order. The timelines of the next LOOKAHEAD items are
+    fetched first, one request at a time, what their REST payloads lack is added (see `_enrich_fetched`), and their
+    accounts are registered for a batch lookup of their profiles (see `_get_user_data`). Mapping, and therefore every
+    id, follows the listing order."""
+
+    iterator = iter(issues)
+    while True:
+        batch = list(itertools.islice(iterator,LOOKAHEAD))
+        if not batch:
+            return
+        batch_data = [_get_issue_data(issue) for issue in batch]
+        timelines = [_fetch_timeline(_get_events,issue) for issue in batch]
+        _enrich_fetched(repo,[(issue_data,timeline) for issue_data,timeline in zip(batch_data,timelines) if timeline.error is None])
+        for issue_data,timeline in zip(batch_data,timelines):   # an error of the fetch is raised when the item is mapped
+            _register_accounts(issue_data,timeline.received())
+        yield from zip(batch_data,timelines)
+
+
+def _enrich_fetched(repo,fetched:list) -> None:
+    """Adds what the REST payloads of the fetched items (`[(issue_data, timeline)]`) lack (see `_enrich_batch`), for all
+    of them at once. If that fails, it is added item by item. An item for which it fails with an error of GitHub, of
+    the network or of GraphQL is mapped without it and listed in `_enrichment['items_without_additions']`. Another
+    error, such as a fault in the code, is kept as the error of the item's timeline, so that the item is skipped.
+    When an item fails because GitHub could not be reached (after the repeats, see RETRY_BACKOFF), one small query
+    tells whether GraphQL answers at all, and if it does not, the remaining items are mapped without the additions
+    too, so that an outage costs the repeats of three queries per batch instead of one per item."""
+
+    def payloads(items):
+        return [(issue_data,[event.raw_data for event in timeline.received()]) for issue_data,timeline in items]
+
+    try:
+        return _enrich_batch(repo,payloads(fetched))
+    except Exception:
+        pass
+    for place,(issue_data,timeline) in enumerate(fetched):
+        try:
+            _enrich_batch(repo,payloads([(issue_data,timeline)]))
+        except ADDITION_ERRORS as e:
+            _enrichment['items_without_additions'][issue_data['number']] = _failure(e)
+            if _unavailable(e) and not _graphql_answers(repo):
+                for later,_ in fetched[place + 1:]:
+                    _enrichment['items_without_additions'][later['number']] = _failure(e)
+                return
+        except Exception as e:
+            timeline.error = e
+
+
+def _graphql_answers(repo) -> bool:
+    """Whether GraphQL answers the smallest query (the token's rate limit)."""
+    try:
+        _graphql(repo._requester,'{ rateLimit { remaining resetAt } }',{})
+        return True
+    except ADDITION_ERRORS:
+        return False
+
+
+def _undo_partial_issue(growing_tables:list,table_sizes:list) -> None:
+    """Removes every record added after `table_sizes` were taken (dictionaries keep insertion order).
+    Used when mapping an issue fails halfway, so that no issue is stored with a truncated timeline."""
+
+    for table,size in zip(growing_tables,table_sizes):
+        for key in list(table)[size:]:
+            del table[key]
+
+    return None
+
+
+def _or_listed(growing_tables:list,failures:dict,key:str,action) -> None:
+    """Runs `action()`. If it fails with an error of GitHub, of the network or of GraphQL, what it added is
+    removed again (see `_undo_partial_issue`) and `failures[key]` gives the error."""
+
+    table_sizes = [len(table) for table in growing_tables]
+    try:
+        action()
+    except ADDITION_ERRORS as e:
+        _undo_partial_issue(growing_tables,table_sizes)
+        failures[key] = _failure(e)

@@ -16,7 +16,7 @@ dependencies = [
   "pyarrow",
   "polars",
   "duckdb>=1.1.0",
-  "PyGithub",
+  "PyGithub>=2.6",
   "dash",
   "dash_bootstrap_components",
   "dash_cytoscape",
