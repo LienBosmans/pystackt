@@ -60,6 +60,26 @@ export_to_ocel2(
 )
 ```
 
+## 📚 How to cite
+
+If you use PyStack't in your research, please consider citing
+our [BPM 2025 demo paper](https://ceur-ws.org/Vol-4032/paper-28.pdf).
+
+```bibtex
+@inproceedings{bosmans2025pystackt,
+  author    = {Lien Bosmans and Jari Peeperkorn and Johannes De Smedt},
+  title     = {{PyStack't}: Real-Life Data for Object-Centric Process Mining},
+  booktitle = {Joint Proceedings of the Best Dissertation Award,
+               Doctoral Consortium, and Demonstration \& Resources
+               Forum at {BPM} 2025},
+  series    = {CEUR Workshop Proceedings},
+  volume    = {4032},
+  pages     = {208--215},
+  year      = {2025},
+  url       = {https://ceur-ws.org/Vol-4032/paper-28.pdf}
+}
+```
+
 ## 👉 Contributing to PyStack't
 
 We welcome any improvements, big and small, as well as new functionality that supports data preparation for object-centric process mining! For more information, please read the [Contributing Guide](https://github.com/LienBosmans/pystackt/blob/main/CONTRIBUTING.md).
