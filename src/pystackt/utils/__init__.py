@@ -1,6 +1,19 @@
 import duckdb
+from contextlib import contextmanager
 
-def _clear_schema(quack_db:str,schema_name:str):
+
+@contextmanager
+def _connection(quack_db:str,con=None):
+    """Yields `con` if given (an open connection that the caller closes), otherwise a new connection to `quack_db`
+    that is closed afterwards."""
+    if con is not None:
+        yield con
+    else:
+        with duckdb.connect(quack_db) as quack:
+            yield quack
+
+
+def _clear_schema(quack_db:str,schema_name:str,con=None):
     """Creates a schema `schema_name`, drops and overwrites existing schema if exists."""
     if schema_name == "main":
         print('Cannot drop schema "main" because it is an internal system entry')
@@ -13,13 +26,13 @@ def _clear_schema(quack_db:str,schema_name:str):
             f"CREATE SCHEMA {schema_name};"
         )
 
-        with duckdb.connect(quack_db) as quack:
+        with _connection(quack_db,con) as quack:
             quack.sql(sql_str)
 
     return None
 
 
-def _create_view(quack_db:str,schema_name:str,view_name:str,select_statement:str):
+def _create_view(quack_db:str,schema_name:str,view_name:str,select_statement:str,con=None):
     """Creates a view `view_name` in the schema `schema_name` of DuckDB database file `quack_db`,
     using the SQL code in `select_statement`."""
 
@@ -27,7 +40,7 @@ def _create_view(quack_db:str,schema_name:str,view_name:str,select_statement:str
         create or replace view  ''' + f"{schema_name}.{view_name}" + ''' as       
             ''' + select_statement + '\n'
 
-    with duckdb.connect(quack_db) as quack:
+    with _connection(quack_db,con) as quack:
         quack.sql(sql_str)
 
     return None
