@@ -1,6 +1,5 @@
 from pystackt.extractors.github.class_definitions import *
 import polars as pl
-import duckdb
 
 def _extract_dataframe(table:dict) -> pl.DataFrame:
     """Converts a dictionary of objects into a table (as a dataframe)."""
@@ -13,12 +12,9 @@ def _extract_dataframe(table:dict) -> pl.DataFrame:
 
     return df_records
 
-def _dataframe_to_persistent_duckdb(df_records:pl.DataFrame,table_name:str,duckdb_file_name,schema_name:str) -> None:
-    """Stores a dataframe in a duckdb table (in defined duckdb_file database).
+def _dataframe_to_persistent_duckdb(df_records:pl.DataFrame,table_name:str,schema_name:str,con) -> None:
+    """Stores a dataframe in a duckdb table, through the open connection `con`.
     Overwrites a table if it already exists."""
-
-    # connect to DuckDB database
-    con = duckdb.connect(duckdb_file_name)
 
     # drop table if it already exists
     con.sql('''--sql

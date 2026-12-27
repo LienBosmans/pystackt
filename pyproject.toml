@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pystackt"
-version = "0.1.0"
+version = "0.2.0"
 authors = [
   { name="Lien Bosmans", email="lienbosmans@live.com" },
 ]
@@ -16,7 +16,7 @@ dependencies = [
   "pyarrow",
   "polars",
   "duckdb>=1.1.0",
-  "PyGithub",
+  "PyGithub>=2.6",
   "dash",
   "dash_bootstrap_components",
   "dash_cytoscape",

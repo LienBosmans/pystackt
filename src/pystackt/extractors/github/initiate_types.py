@@ -1,9 +1,10 @@
 from pystackt.extractors.github.class_definitions import *
 
 def _initiate_object_types() -> dict:
-    """Initiates the object types `issue`, `user`, `team`, `commit`."""
+    """Initiates the object types `issue`, `pull_request`, `user`, `team`, `commit`."""
 
     descriptions = ['issue',
+                    'pull_request',
                     'user',
                     'team',
                     'commit'
@@ -17,16 +18,18 @@ def _initiate_object_types() -> dict:
 
 def _initiate_object_attributes(object_types:dict) -> dict:
     """Initiates below object attributes, linking them to the correct object type.
-    `issue`: `number`, `title`, `state`
+    `issue` and `pull_request`: `number`, `title`, `timeline_url`
     `user`: `id`, `login`, `url`, `type`
     `team`: `id`, `slug`, `name`, `privacy`, `url`
     `commit`: `sha`, `commit_message`, `url`
     """
 
-    descriptions = {'issue':[['number','integer'],
-                             ['title','varchar'],
-                             ['timeline_url','varchar']
-                            ],
+    item_attributes = [['number','integer'],
+                       ['title','varchar'],
+                       ['timeline_url','varchar']
+                      ]
+    descriptions = {'issue':item_attributes,
+                    'pull_request':item_attributes,
                     'user':[['id','integer'],
                             ['login','varchar'],
                             ['url','varchar'],
