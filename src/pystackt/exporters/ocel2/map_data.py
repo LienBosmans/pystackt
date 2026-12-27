@@ -2,9 +2,9 @@ from pystackt.utils import _connection
 
 
 def _type_maps(descriptions:list) -> dict:
-    """Type name -> its `ocel_type_map`, which names its table (`event_<map>`, `object_<map>`): the name in lower case,
-    with spaces and hyphens replaced by underscores. A name that would give the table of an earlier name in
-    `descriptions`, or one of the format's own tables, gets `_2` appended (or `_3`, and so on)."""
+    """Maps each type name in `descriptions` to a unique `ocel_type_map` suffix for `event_<map>` 
+    or `object_<map>` tables. Descriptions are converted to lowercase. Spaces and hypens are 
+    replaced with underscores. Duplicates get '_2' (or `_3`, and so on) appended."""
 
     maps,used = {},{'map_type','object'}   # `event_object`, `event_map_type`, `object_object`, `object_map_type`
     for description in descriptions:
@@ -19,12 +19,13 @@ def _type_maps(descriptions:list) -> dict:
 
 
 def _quoted(name:str) -> str:
-    """`name` as an SQL identifier, so that a table or attribute name may hold spaces and other characters."""
+    """Returns `name` wrapped in double quotes as an SQL identifier, escaping any existing double quotes 
+    so it can safely contain spaces or special characters.."""
     return '"' + name.replace('"','""') + '"'
 
 
 def _literal(text:str) -> str:
-    """`text` as an SQL string."""
+    """Returns `text` wrapped in single quotes as an SQL string literal, escaping any existing single quotes."""
     return "'" + text.replace("'","''") + "'"
 
 
@@ -60,8 +61,8 @@ def _create_ocel2_table(table_name:str,table_columns:list[str],sql_query:str,qua
 
 
 def _ocel2_map_type(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
-    """Creates the OCEL 2.0 `event_map_type` table (if `is_event = True`) or `object_map_type` table in `schema_out`:
-    every type name of `schema_in` once, with its `ocel_type_map` (see `_type_maps`), in the order of the types' ids."""
+    """Creates the OCEL 2.0 `event_map_type` table (if `is_event = True`) or `object_map_type` table in `schema_out` of `quack_db`.
+    Descriptions in `event_types` or `object_types` tables are cleaned up using `_type_maps()`."""
 
     kind = 'event' if is_event else 'object'
     print(f"    creating OCEL 2.0 table '{kind}_map_type'")
@@ -77,7 +78,7 @@ def _ocel2_map_type(is_event:bool,quack_db:str="./quack.duckdb",schema_in:str="m
 
 
 def _ocel2_event(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
-    """Creates the OCEL 2.0 `event` table in `schema_out` using the tables in `schema_in`
+    """Creates the OCEL 2.0 `event` table in `schema_out` using the `events` and `event_types` tables in `schema_in`
     of the DuckDB database `quack_db`. An event without a time or a type is left out (see `_report_left_out`)."""
 
     # Prepare OCEL 2.0 table
@@ -101,9 +102,9 @@ def _ocel2_event(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:s
 
 
 def _ocel2_event_object(quack_db:str="./quack.duckdb",schema_in:str="main",schema_out:str="ocel2",con=None):
-    """Creates the OCEL 2.0 `event_object` table in `schema_out` using the tables in `schema_in`
-    of the DuckDB database `quack_db`. A relation to an event or object that the `event` or `object` table lacks, or
-    without a qualifier, is left out (see `_report_left_out`)."""
+    """Creates the OCEL 2.0 `event_object` table in `schema_out` using the `event_to_object` and `relation_qualifiers` 
+    tables in `schema_in` of the DuckDB database `quack_db`. A relation to an event or object that the `event` or 
+    `object` table lacks, or without a qualifier, is left out (see `_report_left_out`)."""
 
     # Prepare OCEL 2.0 table
     sql_query = """--sql
@@ -115,10 +116,12 @@ def _ocel2_event_object(quack_db:str="./quack.duckdb",schema_in:str="main",schem
             """ + f"{schema_in}.event_to_object as event_to_object" + """--sql
             inner join """ + f"{schema_in}.relation_qualifiers as qualifiers" + """--sql
                 on event_to_object.qualifier_id = qualifiers.id
+            semi join """ + f"{schema_out}.event" + """--sql
+                on event_to_object.event_id::varchar = event.ocel_id
+            semi join """ + f"{schema_out}.object" + """--sql
+                on event_to_object.object_id::varchar = object.ocel_id
         where
             qualifiers.description is not null
-            and cast(event_to_object.event_id as varchar) in (select ocel_id from """ + f"{schema_out}.event" + """)
-            and cast(event_to_object.object_id as varchar) in (select ocel_id from """ + f"{schema_out}.object" + """)
     """
 
     # Write OCEL 2.0 table
@@ -143,10 +146,12 @@ def _ocel2_object_object(quack_db:str="./quack.duckdb",schema_in:str="main",sche
             """ + f"{schema_in}.object_to_object as object_to_object" + """--sql
             inner join """ + f"{schema_in}.relation_qualifiers as qualifiers" + """--sql
                 on object_to_object.qualifier_id = qualifiers.id
+            semi join """ + f"{schema_out}.object as source_object" + """--sql
+                on object_to_object.source_object_id::varchar = source_object.ocel_id
+            semi join """ + f"{schema_out}.object as target_object" + """--sql
+                on object_to_object.source_object_id::varchar = target_object.ocel_id
         where
             qualifiers.description is not null
-            and cast(object_to_object.source_object_id as varchar) in (select ocel_id from """ + f"{schema_out}.object" + """)
-            and cast(object_to_object.target_object_id as varchar) in (select ocel_id from """ + f"{schema_out}.object" + """)
     """
 
     # Write OCEL 2.0 table
@@ -183,24 +188,35 @@ def _report_left_out(quack_db:str="./quack.duckdb",schema_in:str="main",schema_o
     events without a time or a type, objects without a type, and relations without a qualifier or to an event or object
     that is missing or left out. A relation counts once per (source, target, qualifier), as OCEL 2.0 keeps it."""
 
-    counts = {
-        'events without a time or a type': (f"select count(*) from {schema_in}.events",f"select count(*) from {schema_out}.event"),
-        'objects without a type': (f"select count(*) from {schema_in}.objects",f"select count(*) from {schema_out}.object"),
+    count_queries = {
+        'events without a time or a type': (
+            f"select count(*) from {schema_in}.events",
+            f"select count(*) from {schema_out}.event"
+        ),
+        'objects without a type': (
+            f"select count(*) from {schema_in}.objects",
+            f"select count(*) from {schema_out}.object"
+        ),
         'event-to-object relations without a qualifier, or to an event or object that is missing or left out': (
-            f"""select count(*) from (select distinct links.event_id, links.object_id, qualifiers.description
-                from {schema_in}.event_to_object as links left join {schema_in}.relation_qualifiers as qualifiers
-                on links.qualifier_id = qualifiers.id)""",
-            f"select count(*) from {schema_out}.event_object"),
+            f"""select count(distinct (links.event_id, links.object_id, qualifiers.description))
+                from {schema_in}.event_to_object as links left join {schema_in}.relation_qualifiers as qualifiers on links.qualifier_id = qualifiers.id""",
+            f"select count(*) from {schema_out}.event_object"
+        ),
         'object-to-object relations without a qualifier, or to an object that is missing or left out': (
-            f"""select count(*) from (select distinct links.source_object_id, links.target_object_id, qualifiers.description
-                from {schema_in}.object_to_object as links left join {schema_in}.relation_qualifiers as qualifiers
-                on links.qualifier_id = qualifiers.id)""",
+            f"""select count(distinct (links.source_object_id, links.target_object_id, qualifiers.description))
+                from {schema_in}.object_to_object as links left join {schema_in}.relation_qualifiers as qualifiers on links.qualifier_id = qualifiers.id""",
             f"select count(*) from {schema_out}.object_object"),
     }
-    with _connection(quack_db,con) as quack:
-        left_out = {what:quack.sql(source).fetchone()[0] - quack.sql(exported).fetchone()[0]
-                    for what,(source,exported) in counts.items()}
-    left_out = [f"{what}: {number}" for what,number in left_out.items() if number]
+
+    left_out = []
+    with _connection(quack_db, con) as quack:
+        for what, (source_query, exported_query) in count_queries.items():
+            source_count = quack.sql(source_query).fetchone()[0]
+            exported_count = quack.sql(exported_query).fetchone()[0]
+            diff = source_count - exported_count
+            if diff:
+                left_out.append(f"{what}: {diff}")
+
     if left_out:
         print(f"WARNING: the OCEL 2.0 export leaves out {'. '.join(left_out)}.")
 
@@ -210,14 +226,14 @@ def _report_left_out(quack_db:str="./quack.duckdb",schema_in:str="main",schema_o
 def _get_map_types(quack_db:str="./quack.duckdb",schema_out:str="ocel2",is_event:bool=True,con=None):
     """Returns a list of all OCEL 2.0 event map types (if `is_event = True`) or object map types (if `is_event = False`)."""
     if is_event:
-        sql_str = f"SELECT ocel_type_map FROM {schema_out}.event_map_type"
+        sql_str = f"select list(ocel_type_map) from {schema_out}.event_map_type"
     else:
-        sql_str = f"SELECT ocel_type_map FROM {schema_out}.object_map_type"
+        sql_str = f"select list(ocel_type_map) from {schema_out}.object_map_type"
 
     with _connection(quack_db,con) as quack:
-        map_types = [row[0] for row in quack.sql(sql_str).fetchall()]
+        map_types = quack.sql(sql_str).fetchone()[0]
 
-    return map_types
+    return map_types or []
 
 
 def _get_event_type_unpivoted(schema_in:str="main",schema_out:str="ocel2") -> str:
@@ -295,24 +311,20 @@ def _get_attributes_all_types(is_event:bool,quack_db:str="./quack.duckdb",schema
         sql_get_unpivoted_data = _get_object_type_unpivoted(schema_in,schema_out)
 
     sql_str = """--sql
-        select distinct
+        select 
             ocel_type_map,
-            attribute_column_name,
-            attribute_datatype
-        from
+            list_sort( list(distinct [attribute_column_name, attribute_datatype]) )
+        from 
             """ + f"({sql_get_unpivoted_data})" + """--sql
         where
             attribute_column_name is not null
             and attribute_datatype is not null
-        order by
-            ocel_type_map,
-            attribute_column_name
+        group by ocel_type_map
+        order by ocel_type_map
     """
 
-    attributes = {}
     with _connection(quack_db,con) as quack:
-        for ocel_type,column_name,datatype in quack.sql(sql_str).fetchall():
-            attributes.setdefault(ocel_type,[]).append([column_name,datatype])
+        attributes = dict(quack.sql(sql_str).fetchall())
 
     return attributes
 
@@ -386,18 +398,20 @@ def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="
     initial_columns = ""
     change_columns = ""
     for column_name,datatype in attribute_columns:
-        initial_columns += (f",\n                max(case when attribute_column_name = {_literal(column_name)} and value_rank = 1 "
-                            f"and value_time = object_time then attribute_value end)::{datatype} as {_quoted(column_name)}")
+        initial_columns += (f",\n                max(attribute_value) filter(where attribute_column_name = {_literal(column_name)} and value_rank = 1 "
+                            f"and value_time = object_time)::{datatype} as {_quoted(column_name)}")
         change_columns += f",\n                (case when attribute_column_name = {_literal(column_name)} then attribute_value end)::{datatype} as {_quoted(column_name)}"
 
     sql_query = """--sql
-        with ranked_values as (
+        with unpivoted as (
             select
                 *,
                 row_number() over (partition by ocel_id, attribute_column_name order by value_time, value_id) as value_rank,
                 lag(attribute_value) over (partition by ocel_id, attribute_column_name order by value_time, value_id) as previous_value,
-                coalesce(min(case when attribute_column_name is not null then value_time end) over (partition by ocel_id),
-                         make_date(1970,1,1)::datetime) as object_time
+                coalesce(
+                    min(value_time) filter (where attribute_column_name is not null) over (partition by ocel_id),
+                    make_date(1970,1,1)::datetime
+                ) as object_time
             from
                 """ + f"({_get_object_type_unpivoted(schema_in,schema_out)})" + """--sql
             where
@@ -407,7 +421,7 @@ def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="
             select
                 ocel_id,
                 min(object_time) as ocel_time,
-                null::varchar as ocel_changed_field""" + initial_columns + """
+                null::varchar as ocel_changed_field""" + initial_columns + """--sql
             from
                 ranked_values
             group by
@@ -417,7 +431,7 @@ def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="
             select
                 ocel_id,
                 value_time as ocel_time,
-                attribute_column_name as ocel_changed_field""" + change_columns + """
+                attribute_column_name as ocel_changed_field""" + change_columns + """--sql
             from
                 ranked_values
             where
