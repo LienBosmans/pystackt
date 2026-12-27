@@ -35,7 +35,7 @@ def _check_ids(quack_db:str="./quack.duckdb",schema_in:str="main",con=None):
 
     with _connection(quack_db,con) as quack:
         for table in ('events','objects','event_types','object_types','event_attributes','object_attributes','relation_qualifiers'):
-            rows,ids = quack.sql(f"select count(*), count(distinct id) from {schema_in}.{table}").fetchone()
+            rows,ids = quack.sql(f"select count(*), count(distinct id) from {schema_in}.{table}").fetchall()[0]
             if rows != ids:
                 raise ValueError(f"{schema_in}.{table} has {rows - ids} rows without an id or with the id of another row: "
                                  "the OCEL 2.0 export needs one id per row.")
@@ -211,8 +211,8 @@ def _report_left_out(quack_db:str="./quack.duckdb",schema_in:str="main",schema_o
     left_out = []
     with _connection(quack_db, con) as quack:
         for what, (source_query, exported_query) in count_queries.items():
-            source_count = quack.sql(source_query).fetchone()[0]
-            exported_count = quack.sql(exported_query).fetchone()[0]
+            source_count = quack.sql(source_query).fetchall()[0][0]
+            exported_count = quack.sql(exported_query).fetchall()[0][0]
             diff = source_count - exported_count
             if diff:
                 left_out.append(f"{what}: {diff}")
@@ -231,7 +231,7 @@ def _get_map_types(quack_db:str="./quack.duckdb",schema_out:str="ocel2",is_event
         sql_str = f"select list(ocel_type_map) from {schema_out}.object_map_type"
 
     with _connection(quack_db,con) as quack:
-        map_types = quack.sql(sql_str).fetchone()[0]
+        map_types = quack.sql(sql_str).fetchall()[0][0]
 
     return map_types or []
 
@@ -403,7 +403,7 @@ def _ocel2_object_type_table(ocel_type:str,attribute_columns:list,quack_db:str="
         change_columns += f",\n                (case when attribute_column_name = {_literal(column_name)} then attribute_value end)::{datatype} as {_quoted(column_name)}"
 
     sql_query = """--sql
-        with unpivoted as (
+        with ranked_values as (
             select
                 *,
                 row_number() over (partition by ocel_id, attribute_column_name order by value_time, value_id) as value_rank,
