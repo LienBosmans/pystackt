@@ -62,8 +62,7 @@ export_to_ocel2(
 
 ## 📚 How to cite
 
-If you use PyStack't in your research, please consider citing
-our [BPM 2025 demo paper](https://ceur-ws.org/Vol-4032/paper-28.pdf).
+If you use PyStack't in your research, please consider citing our [BPM 2025 demo paper](https://ceur-ws.org/Vol-4032/paper-28.pdf).
 
 ```bibtex
 @inproceedings{bosmans2025pystackt,

@@ -128,7 +128,7 @@ def get_github_log(GITHUB_ACCESS_TOKEN:str,repo_owner:str,repo_name:str,
     objects = {}
     object_attribute_values = {}
 
-    existing_users = {} # aditional dictionary used to check if a user already exists as an object
+    existing_users = {}         # aditional dictionary used to check if a user already exists as an object
     existing_commits = {}       # sha -> commit object, used to create one object per commit
     issue_objects = {}          # item number -> `issue` or `pull_request` object, to link cross-references within the repository
     pending_commit_links = {}   # event id -> (event, sha, qualifier, description), linked to the commit object after the loop
